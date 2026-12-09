@@ -1,0 +1,118 @@
+name: Release DailyFlow
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0)"
+        required: true
+        default: "v0.1.0"
+
+permissions:
+  contents: write
+
+jobs:
+  create-release:
+    name: Create GitHub Release
+    runs-on: ubuntu-latest
+    outputs:
+      tag_name: ${{ steps.meta.outputs.tag_name }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Determine tag name
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF#refs/tags/}"
+          fi
+          echo "tag_name=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Create Release on GitHub
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.meta.outputs.tag_name }}
+        run: |
+          cat <<'EOF' > release_notes.md
+          ## DailyFlow ${{ steps.meta.outputs.tag_name }} — AI 每日 TODO 桌面应用 (Windows)
+
+          基于 **Tauri v2 + Rust + React + TypeScript + Tailwind CSS** 构建的轻量级 Windows 桌面 TODO 软件。
+
+          ### 核心特性
+          1. **按每日创建 TODO 清单页 & 每日固定项**
+             - 按日期独立管理每日待办，内置月历视图与完成率进度追踪。
+             - 支持配置「每日固定 TODO 项」（每天 / 工作日 / 周末 / 自定义星期），开启新日期自动填充，并支持一键同步与未完成项顺延次日。
+          2. **自定义 AI 模型 & 自动每日/周总结**
+             - 兼容任意 OpenAI 协议接口（自定义访问链接 Base URL、API Key 与模型名称，内置 OpenAI / 通义千问 / DeepSeek / 智谱 GLM / OpenRouter / Ollama 快捷预设及连接测试）。
+             - 支持手动一键生成与按计划时间自动生成 **每日总结** 和 **周总结**（含本周 7 日推进柱状图、Markdown 预览与编辑复制）。
+          3. **全局快捷键截图框选 & AI 自动识别提取待办**
+             - 默认全局快捷键 `Alt+Shift+S`（可自定义录制），配合 Windows 系统托盘后台常驻随时唤起全屏框选。
+             - 自动调用视觉模型识别截图文字并整理出待办事项添加到当日 TODO（支持预览确认或全自动静默添加，并支持 `Ctrl+V` 粘贴/上传图片）。
+
+          ### 安装包说明
+          - `DailyFlow_*_x64-setup.exe`：Windows NSIS 安装程序（推荐）
+          - `DailyFlow_*_x64_en-US.msi`：Windows MSI 安装包
+          - `DailyFlow-*-windows-x64-portable.exe`：免安装绿色便携版（需系统已内置 WebView2 Runtime）
+          EOF
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release edit "$TAG" --title "DailyFlow $TAG" --notes-file release_notes.md
+          else
+            gh release create "$TAG" --title "DailyFlow $TAG" --notes-file release_notes.md
+          fi
+
+  build-windows:
+    name: Build & Upload Windows Artifacts
+    needs: create-release
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: "npm"
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build Tauri Windows installers & executable
+        run: npm run tauri build
+
+      - name: Upload Windows Release Assets
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.create-release.outputs.tag_name }}
+        run: |
+          $assets = @()
+          $portable = "DailyFlow-$env:TAG-windows-x64-portable.exe"
+          Copy-Item "src-tauri/target/release/dailyflow-todo.exe" $portable -Force
+          $assets += $portable
+
+          $nsis = Get-ChildItem "src-tauri/target/release/bundle/nsis/*.exe" -ErrorAction SilentlyContinue
+          foreach ($f in $nsis) { $assets += $f.FullName }
+
+          $msi = Get-ChildItem "src-tauri/target/release/bundle/msi/*.msi" -ErrorAction SilentlyContinue
+          foreach ($f in $msi) { $assets += $f.FullName }
+
+          Write-Host "Uploading assets to release $env:TAG :"
+          $assets | ForEach-Object { Write-Host " - $_" }
+
+          gh release upload $env:TAG @assets --clobber
