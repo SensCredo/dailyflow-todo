@@ -34,15 +34,15 @@ jobs:
           fi
           echo "tag_name=$TAG" >> "$GITHUB_OUTPUT"
 
-      - name: Create Release on GitHub
+      - name: Create or Update Release on GitHub
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.meta.outputs.tag_name }}
         run: |
           cat <<'EOF' > release_notes.md
-          ## DailyFlow ${{ steps.meta.outputs.tag_name }} — AI 每日 TODO 桌面应用 (Windows)
+          ## DailyFlow ${{ steps.meta.outputs.tag_name }} — 跨平台 AI 每日 TODO 桌面应用 (Windows / macOS / Linux)
 
-          基于 **Tauri v2 + Rust + React + TypeScript + Tailwind CSS** 构建的轻量级 Windows 桌面 TODO 软件。
+          基于 **Tauri v2 + Rust + React + TypeScript + Tailwind CSS** 构建的轻量级跨平台桌面 TODO 软件。
 
           ### 核心特性
           1. **按每日创建 TODO 清单页 & 每日固定项**
@@ -52,13 +52,25 @@ jobs:
              - 兼容任意 OpenAI 协议接口（自定义访问链接 Base URL、API Key 与模型名称，内置 OpenAI / 通义千问 / DeepSeek / 智谱 GLM / OpenRouter / Ollama 快捷预设及连接测试）。
              - 支持手动一键生成与按计划时间自动生成 **每日总结** 和 **周总结**（含本周 7 日推进柱状图、Markdown 预览与编辑复制）。
           3. **全局快捷键截图框选 & AI 自动识别提取待办**
-             - 默认全局快捷键 `Alt+Shift+S`（可自定义录制），配合 Windows 系统托盘后台常驻随时唤起全屏框选。
-             - 自动调用视觉模型识别截图文字并整理出待办事项添加到当日 TODO（支持预览确认或全自动静默添加，并支持 `Ctrl+V` 粘贴/上传图片）。
+             - 默认全局快捷键 `Alt+Shift+S`（可自定义录制），配合系统托盘后台常驻随时唤起全屏框选。
+             - 自动调用视觉模型识别截图文字并整理出待办事项添加到当日 TODO（支持预览确认或全自动静默添加，并支持拖拽或粘贴图片）。
 
           ### 安装包说明
+
+          #### Windows (x64)
           - `DailyFlow_*_x64-setup.exe`：Windows NSIS 安装程序（推荐）
           - `DailyFlow_*_x64_en-US.msi`：Windows MSI 安装包
           - `DailyFlow-*-windows-x64-portable.exe`：免安装绿色便携版（需系统已内置 WebView2 Runtime）
+
+          #### macOS (Apple Silicon & Intel)
+          - `DailyFlow_*_aarch64.dmg`：适用于 Apple Silicon (M1 / M2 / M3 / M4)
+          - `DailyFlow_*_x64.dmg`：适用于 Intel Mac
+          - 首次打开若提示「已损坏」或「无法验证开发者」（因未公证签名），将应用拖入 `/Applications` 后执行：`xattr -cr /Applications/DailyFlow.app`；使用全局截图功能请在「隐私与安全性」中授予**录屏**与**辅助功能**权限。
+
+          #### Linux (x86_64)
+          - `DailyFlow_*_amd64.AppImage`：通用免安装版本（运行前执行 `chmod +x DailyFlow_*_amd64.AppImage`）
+          - `DailyFlow_*_amd64.deb`：适用于 Ubuntu / Debian / Mint 等发行版
+          - `DailyFlow-*.x86_64.rpm`：适用于 Fedora / RHEL / openSUSE 等发行版
           EOF
 
           if gh release view "$TAG" >/dev/null 2>&1; then
@@ -88,6 +100,7 @@ jobs:
         uses: swatinem/rust-cache@v2
         with:
           workspaces: "./src-tauri -> target"
+          key: windows-x64
 
       - name: Install frontend dependencies
         run: npm ci
@@ -112,7 +125,177 @@ jobs:
           $msi = Get-ChildItem "src-tauri/target/release/bundle/msi/*.msi" -ErrorAction SilentlyContinue
           foreach ($f in $msi) { $assets += $f.FullName }
 
-          Write-Host "Uploading assets to release $env:TAG :"
+          if ($assets.Count -eq 0) {
+            throw "No Windows build artifacts found!"
+          }
+
+          Write-Host "Uploading Windows assets to release $env:TAG :"
           $assets | ForEach-Object { Write-Host " - $_" }
 
-          gh release upload $env:TAG @assets --clobber
+          for ($i = 1; $i -le 3; $i++) {
+            gh release upload $env:TAG @assets --clobber
+            if ($LASTEXITCODE -eq 0) { break }
+            if ($i -eq 3) { exit $LASTEXITCODE }
+            Start-Sleep -Seconds 5
+          }
+
+  build-macos:
+    name: Build & Upload macOS (${{ matrix.label }})
+    needs: create-release
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: Apple Silicon
+            target: aarch64-apple-darwin
+          - label: Intel x64
+            target: x86_64-apple-darwin
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: "npm"
+
+      - name: Setup Rust stable (${{ matrix.target }})
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+          key: macos-${{ matrix.target }}
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build Tauri macOS bundle (${{ matrix.target }})
+        run: npm run tauri build -- --target ${{ matrix.target }}
+
+      - name: Upload macOS Release Assets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.create-release.outputs.tag_name }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          shopt -s nullglob
+          assets=(src-tauri/target/"$TARGET"/release/bundle/dmg/*.dmg)
+          if [ ${#assets[@]} -eq 0 ]; then
+            echo "No macOS .dmg artifacts found for $TARGET!"
+            ls -la "src-tauri/target/$TARGET/release/bundle" || true
+            exit 1
+          fi
+
+          echo "Uploading macOS ($TARGET) assets to release $TAG:"
+          printf ' - %s\n' "${assets[@]}"
+
+          for attempt in 1 2 3; do
+            if gh release upload "$TAG" "${assets[@]}" --clobber; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              exit 1
+            fi
+            sleep 5
+          done
+
+  build-linux:
+    name: Build & Upload Linux Artifacts
+    needs: create-release
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Linux dependencies (Tauri v2 + xcap + RPM)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            curl \
+            wget \
+            file \
+            pkg-config \
+            libssl-dev \
+            libgtk-3-dev \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            libxdo-dev \
+            libclang-dev \
+            clang \
+            libxcb1-dev \
+            libxcb-randr0-dev \
+            libxcb-shm0-dev \
+            libxcb-shape0-dev \
+            libxcb-xfixes0-dev \
+            libxrandr-dev \
+            libdbus-1-dev \
+            libpipewire-0.3-dev \
+            libwayland-dev \
+            libegl-dev \
+            libgbm-dev \
+            rpm \
+            xdg-utils
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: "npm"
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: "./src-tauri -> target"
+          key: linux-x64
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build Tauri Linux packages (.deb, .rpm, .AppImage)
+        env:
+          APPIMAGE_EXTRACT_AND_RUN: "1"
+        run: npm run tauri build
+
+      - name: Upload Linux Release Assets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.create-release.outputs.tag_name }}
+        run: |
+          shopt -s nullglob
+          assets=(
+            src-tauri/target/release/bundle/deb/*.deb
+            src-tauri/target/release/bundle/rpm/*.rpm
+            src-tauri/target/release/bundle/appimage/*.AppImage
+          )
+          if [ ${#assets[@]} -eq 0 ]; then
+            echo "No Linux build artifacts found!"
+            ls -la src-tauri/target/release/bundle || true
+            exit 1
+          fi
+
+          echo "Uploading Linux assets to release $TAG:"
+          printf ' - %s\n' "${assets[@]}"
+
+          for attempt in 1 2 3; do
+            if gh release upload "$TAG" "${assets[@]}" --clobber; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ]; then
+              exit 1
+            fi
+            sleep 5
+          done
