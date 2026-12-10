@@ -209,7 +209,7 @@ jobs:
   build-linux:
     name: Build & Upload Linux Artifacts
     needs: create-release
-    runs-on: ubuntu-22.04
+    runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -240,6 +240,7 @@ jobs:
             libxrandr-dev \
             libdbus-1-dev \
             libpipewire-0.3-dev \
+            libspa-0.2-dev \
             libwayland-dev \
             libegl-dev \
             libgbm-dev \
@@ -259,7 +260,7 @@ jobs:
         uses: swatinem/rust-cache@v2
         with:
           workspaces: "./src-tauri -> target"
-          key: linux-x64
+          key: linux-ubuntu24-x64
 
       - name: Install frontend dependencies
         run: npm ci
@@ -267,6 +268,7 @@ jobs:
       - name: Build Tauri Linux packages (.deb, .rpm, .AppImage)
         env:
           APPIMAGE_EXTRACT_AND_RUN: "1"
+          NO_STRIP: "true"
         run: npm run tauri build
 
       - name: Upload Linux Release Assets

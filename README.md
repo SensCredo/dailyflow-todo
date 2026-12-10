@@ -156,7 +156,7 @@ npm run tauri build -- --target universal-apple-darwin
 
 #### 1. 安装系统依赖
 
-**Ubuntu / Debian / Linux Mint：**
+**Ubuntu 24.04+ / Debian 12+ / Linux Mint：**
 ```bash
 sudo apt-get update
 sudo apt-get install -y \
@@ -165,7 +165,7 @@ sudo apt-get install -y \
   libayatana-appindicator3-dev librsvg2-dev patchelf libxdo-dev \
   libclang-dev clang \
   libxcb1-dev libxcb-randr0-dev libxcb-shm0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
-  libxrandr-dev libdbus-1-dev libpipewire-0.3-dev libwayland-dev libegl-dev libgbm-dev \
+  libxrandr-dev libdbus-1-dev libpipewire-0.3-dev libspa-0.2-dev libwayland-dev libegl-dev libgbm-dev \
   rpm xdg-utils
 ```
 
@@ -190,10 +190,10 @@ sudo pacman -S --needed \
 
 #### 2. 打包构建
 ```bash
-npm run tauri build
+NO_STRIP=true npm run tauri build
 ```
 
-> 若在无 FUSE 环境（如容器或部分 CI 环境）中打包 AppImage，可附加环境变量：`APPIMAGE_EXTRACT_AND_RUN=1 npm run tauri build`。
+> **提示**：在 Ubuntu 24.04 等较新发行版上打包 AppImage 时建议附加 `NO_STRIP=true`（避免 `linuxdeploy` 的 `strip` 对 `.relr.dyn` 段报错）；若在无 FUSE 环境（如容器或 CI）中构建，可同时设置 `APPIMAGE_EXTRACT_AND_RUN=1`。
 
 #### 3. 构建产物
 - `.deb` 安装包：`src-tauri/target/release/bundle/deb/DailyFlow_*_amd64.deb`
