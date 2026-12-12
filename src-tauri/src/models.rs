@@ -21,6 +21,7 @@ pub enum TodoSource {
     Manual,
     Fixed,
     ScreenshotAi,
+    LongTerm,
 }
 
 impl Default for TodoSource {
@@ -45,6 +46,10 @@ pub struct TodoItem {
     pub source: TodoSource,
     #[serde(default)]
     pub template_id: Option<String>,
+    #[serde(default)]
+    pub long_term_id: Option<String>,
+    #[serde(default)]
+    pub long_term_subtask_id: Option<String>,
     #[serde(default)]
     pub time_hint: Option<String>,
     pub created_at: String,
@@ -108,6 +113,60 @@ pub struct FixedTodoTemplate {
     #[serde(default)]
     pub order: i32,
     pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum LongTermStatus {
+    NotStarted,
+    InProgress,
+    Paused,
+    Completed,
+}
+
+impl Default for LongTermStatus {
+    fn default() -> Self {
+        LongTermStatus::InProgress
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LongTermSubtask {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub completed: bool,
+    pub created_at: String,
+    #[serde(default)]
+    pub completed_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LongTermTodo {
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub note: String,
+    #[serde(default)]
+    pub status: LongTermStatus,
+    #[serde(default)]
+    pub priority: Priority,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub start_date: Option<String>,
+    #[serde(default)]
+    pub target_date: Option<String>,
+    #[serde(default)]
+    pub progress: u8,
+    #[serde(default)]
+    pub subtasks: Vec<LongTermSubtask>,
+    #[serde(default)]
+    pub order: i32,
+    pub created_at: String,
+    pub updated_at: String,
+    #[serde(default)]
+    pub completed_at: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -293,6 +352,8 @@ pub struct AppDatabase {
     pub daily_pages: BTreeMap<String, DailyPage>,
     #[serde(default)]
     pub fixed_templates: Vec<FixedTodoTemplate>,
+    #[serde(default)]
+    pub long_term_todos: Vec<LongTermTodo>,
     #[serde(default)]
     pub summaries: BTreeMap<String, SummaryRecord>,
     #[serde(default)]

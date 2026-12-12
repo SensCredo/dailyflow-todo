@@ -127,6 +127,7 @@ fn format_source_cn(s: &TodoSource) -> &'static str {
         TodoSource::Manual => "手动",
         TodoSource::Fixed => "每日固定",
         TodoSource::ScreenshotAi => "截图AI提取",
+        TodoSource::LongTerm => "长期任务",
     }
 }
 

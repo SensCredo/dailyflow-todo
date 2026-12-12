@@ -110,3 +110,85 @@ export function getMonthCalendarDays(year: number, monthIndex: number): string[]
   }
   return days;
 }
+
+export function diffCalendarDays(fromDateStr: string, toDateStr: string): number {
+  const from = parseDateStr(fromDateStr);
+  const to = parseDateStr(toDateStr);
+  return Math.round((to.getTime() - from.getTime()) / (1000 * 60 * 60 * 24));
+}
+
+export interface DeadlineMeta {
+  label: string;
+  shortDate: string;
+  daysLeft: number | null;
+  tone: "overdue" | "urgent" | "normal" | "done" | "none";
+}
+
+export function formatDeadlineMeta(
+  targetDate?: string | null,
+  status?: "not_started" | "in_progress" | "paused" | "completed"
+): DeadlineMeta {
+  if (!targetDate) {
+    return { label: "", shortDate: "", daysLeft: null, tone: "none" };
+  }
+  const shortDate = targetDate.slice(5);
+  const today = getTodayStr();
+  const daysLeft = diffCalendarDays(today, targetDate);
+
+  if (status === "completed") {
+    return {
+      label: `目标 ${shortDate}`,
+      shortDate,
+      daysLeft,
+      tone: "done",
+    };
+  }
+
+  if (status === "paused") {
+    return {
+      label: `目标 ${shortDate}`,
+      shortDate,
+      daysLeft,
+      tone: "done",
+    };
+  }
+
+  if (daysLeft < 0) {
+    return {
+      label: `已逾期 ${Math.abs(daysLeft)} 天`,
+      shortDate,
+      daysLeft,
+      tone: "overdue",
+    };
+  }
+  if (daysLeft === 0) {
+    return {
+      label: "今天截止",
+      shortDate,
+      daysLeft,
+      tone: "urgent",
+    };
+  }
+  if (daysLeft === 1) {
+    return {
+      label: "明天截止",
+      shortDate,
+      daysLeft,
+      tone: "urgent",
+    };
+  }
+  if (daysLeft <= 3) {
+    return {
+      label: `剩余 ${daysLeft} 天`,
+      shortDate,
+      daysLeft,
+      tone: "urgent",
+    };
+  }
+  return {
+    label: `剩余 ${daysLeft} 天`,
+    shortDate,
+    daysLeft,
+    tone: "normal",
+  };
+}

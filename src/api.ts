@@ -9,7 +9,10 @@ import type {
   DailyPage,
   DateOverview,
   FixedTodoTemplate,
+  LongTermStatus,
+  LongTermTodo,
   Priority,
+  PushLongTermResult,
   RecurrenceRule,
   ScreenshotExtractionResult,
   ShortcutStatus,
@@ -68,6 +71,40 @@ export const api = {
     invoke<FixedTodoTemplate[]>("delete_fixed_template", { id }),
   reorderFixedTemplates: (orderedIds: string[]) =>
     invoke<FixedTodoTemplate[]>("reorder_fixed_templates", { orderedIds }),
+
+  // Long-Term TODOs
+  listLongTermTodos: () => invoke<LongTermTodo[]>("list_long_term_todos"),
+  upsertLongTermTodo: (input: {
+    id?: string | null;
+    title: string;
+    note?: string;
+    status: LongTermStatus;
+    priority: Priority;
+    tags: string[];
+    start_date?: string | null;
+    target_date?: string | null;
+    progress: number;
+    subtasks: Array<{ id?: string | null; title: string; completed: boolean }>;
+  }) => invoke<LongTermTodo[]>("upsert_long_term_todo", { input }),
+  deleteLongTermTodo: (id: string) =>
+    invoke<LongTermTodo[]>("delete_long_term_todo", { id }),
+  updateLongTermStatus: (id: string, status: LongTermStatus) =>
+    invoke<LongTermTodo[]>("update_long_term_status", { id, status }),
+  updateLongTermProgress: (id: string, progress: number) =>
+    invoke<LongTermTodo[]>("update_long_term_progress", { id, progress }),
+  toggleLongTermSubtask: (id: string, subtaskId: string) =>
+    invoke<LongTermTodo[]>("toggle_long_term_subtask", { id, subtaskId }),
+  addLongTermSubtask: (id: string, title: string) =>
+    invoke<LongTermTodo[]>("add_long_term_subtask", { id, title }),
+  deleteLongTermSubtask: (id: string, subtaskId: string) =>
+    invoke<LongTermTodo[]>("delete_long_term_subtask", { id, subtaskId }),
+  reorderLongTermTodos: (orderedIds: string[]) =>
+    invoke<LongTermTodo[]>("reorder_long_term_todos", { orderedIds }),
+  pushLongTermToDaily: (input: {
+    date: string;
+    long_term_id: string;
+    subtask_id?: string | null;
+  }) => invoke<PushLongTermResult>("push_long_term_to_daily", { input }),
 
   // AI & Summaries
   testAiConnection: (config: AiConfig) =>

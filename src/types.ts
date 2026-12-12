@@ -1,5 +1,5 @@
 export type Priority = "low" | "medium" | "high";
-export type TodoSource = "manual" | "fixed" | "screenshot_ai";
+export type TodoSource = "manual" | "fixed" | "screenshot_ai" | "long_term";
 
 export interface TodoItem {
   id: string;
@@ -10,6 +10,8 @@ export interface TodoItem {
   tags: string[];
   source: TodoSource;
   template_id?: string | null;
+  long_term_id?: string | null;
+  long_term_subtask_id?: string | null;
   time_hint?: string | null;
   created_at: string;
   completed_at?: string | null;
@@ -39,6 +41,43 @@ export interface FixedTodoTemplate {
   enabled: boolean;
   order: number;
   created_at: string;
+}
+
+export type LongTermStatus =
+  | "not_started"
+  | "in_progress"
+  | "paused"
+  | "completed";
+
+export interface LongTermSubtask {
+  id: string;
+  title: string;
+  completed: boolean;
+  created_at: string;
+  completed_at?: string | null;
+}
+
+export interface LongTermTodo {
+  id: string;
+  title: string;
+  note: string;
+  status: LongTermStatus;
+  priority: Priority;
+  tags: string[];
+  start_date?: string | null;
+  target_date?: string | null;
+  progress: number;
+  subtasks: LongTermSubtask[];
+  order: number;
+  created_at: string;
+  updated_at: string;
+  completed_at?: string | null;
+}
+
+export interface PushLongTermResult {
+  page: DailyPage;
+  added: boolean;
+  long_term_todos: LongTermTodo[];
 }
 
 export interface DayStat {

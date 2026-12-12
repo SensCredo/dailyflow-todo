@@ -9,12 +9,14 @@ use crate::capture::{
 };
 use crate::models::{
     AiConfig, AiExtractedTodo, AppSettings, CaptureHistoryItem, ConnectionTestResult, DailyPage,
-    DateOverview, FixedTodoTemplate, Priority, RecurrenceRule, ScreenshotExtractionResult,
-    SummaryRecord, SummaryStats, TodoItem, TodoSource,
+    DateOverview, FixedTodoTemplate, LongTermStatus, LongTermSubtask, LongTermTodo, Priority,
+    RecurrenceRule, ScreenshotExtractionResult, SummaryRecord, SummaryStats, TodoItem, TodoSource,
 };
 use crate::storage::{
-    build_date_overviews, compute_daily_stats, compute_weekly_stats, current_iso_week_key,
-    ensure_daily_page_inner, now_iso, today_str, week_key_to_dates, AppState,
+    apply_long_term_status, build_date_overviews, compute_daily_stats, compute_weekly_stats,
+    current_iso_week_key, ensure_daily_page_inner, now_iso, push_long_term_to_daily_inner,
+    recompute_long_term_progress, sync_daily_from_subtask_toggle, sync_long_term_from_daily_toggle,
+    today_str, week_key_to_dates, AppState,
 };
 use chrono::{Datelike, Local, Timelike};
 use serde::{Deserialize, Serialize};
@@ -170,6 +172,8 @@ fn add_todo(state: State<'_, AppState>, input: AddTodoInput) -> Result<DailyPage
             .collect(),
         source: input.source,
         template_id: None,
+        long_term_id: None,
+        long_term_subtask_id: None,
         time_hint: input.time_hint.filter(|t| !t.trim().is_empty()),
         created_at: now_iso(),
         completed_at: None,
@@ -235,23 +239,37 @@ fn toggle_todo(
     id: String,
 ) -> Result<DailyPage, String> {
     let mut db = state.db.lock().map_err(|e| format!("锁定数据失败: {e}"))?;
-    let page = db
-        .daily_pages
-        .get_mut(&date)
-        .ok_or_else(|| "未找到该日期清单".to_string())?;
-    let item = page
-        .items
-        .iter_mut()
-        .find(|i| i.id == id)
-        .ok_or_else(|| "未找到指定待办项".to_string())?;
-    item.completed = !item.completed;
-    item.completed_at = if item.completed {
-        Some(now_iso())
-    } else {
-        None
+    let sync_target = {
+        let page = db
+            .daily_pages
+            .get_mut(&date)
+            .ok_or_else(|| "未找到该日期清单".to_string())?;
+        let item = page
+            .items
+            .iter_mut()
+            .find(|i| i.id == id)
+            .ok_or_else(|| "未找到指定待办项".to_string())?;
+        item.completed = !item.completed;
+        item.completed_at = if item.completed {
+            Some(now_iso())
+        } else {
+            None
+        };
+        page.updated_at = now_iso();
+        item.long_term_id
+            .clone()
+            .map(|lt_id| (lt_id, item.long_term_subtask_id.clone(), item.completed))
     };
-    page.updated_at = now_iso();
-    let cloned = page.clone();
+
+    if let Some((lt_id, sub_id, completed)) = sync_target {
+        sync_long_term_from_daily_toggle(&mut db, &lt_id, sub_id.as_deref(), completed);
+    }
+
+    let cloned = db
+        .daily_pages
+        .get(&date)
+        .cloned()
+        .ok_or_else(|| "未找到该日期清单".to_string())?;
     state.save_db_locked(&db)?;
     Ok(cloned)
 }
@@ -430,6 +448,416 @@ fn reorder_fixed_templates(
     let cloned = db.fixed_templates.clone();
     state.save_db_locked(&db)?;
     Ok(cloned)
+}
+
+// ==================== Long-Term TODO Commands ====================
+
+#[tauri::command]
+fn list_long_term_todos(state: State<'_, AppState>) -> Result<Vec<LongTermTodo>, String> {
+    let db = state.db.lock().map_err(|e| format!("锁定数据失败: {e}"))?;
+    let mut list = db.long_term_todos.clone();
+    list.sort_by_key(|t| t.order);
+    Ok(list)
+}
+
+#[derive(Debug, Deserialize)]
+struct UpsertLongTermSubtaskInput {
+    id: Option<String>,
+    title: String,
+    #[serde(default)]
+    completed: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct UpsertLongTermTodoInput {
+    id: Option<String>,
+    title: String,
+    #[serde(default)]
+    note: String,
+    #[serde(default)]
+    status: LongTermStatus,
+    #[serde(default)]
+    priority: Priority,
+    #[serde(default)]
+    tags: Vec<String>,
+    #[serde(default)]
+    start_date: Option<String>,
+    #[serde(default)]
+    target_date: Option<String>,
+    #[serde(default)]
+    progress: u8,
+    #[serde(default)]
+    subtasks: Vec<UpsertLongTermSubtaskInput>,
+}
+
+#[tauri::command]
+fn upsert_long_term_todo(
+    state: State<'_, AppState>,
+    input: UpsertLongTermTodoInput,
+) -> Result<Vec<LongTermTodo>, String> {
+    let title = input.title.trim().to_string();
+    if title.is_empty() {
+        return Err("长期任务标题不能为空".to_string());
+    }
+
+    let mut db = state.db.lock().map_err(|e| format!("锁定数据失败: {e}"))?;
+    let now = now_iso();
+    let clean_tags: Vec<String> = input
+        .tags
+        .into_iter()
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+        .collect();
+    let clean_start = input
+        .start_date
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let clean_target = input
+        .target_date
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let mut synced_subtasks: Vec<(String, String, bool)> = Vec::new();
+
+    if let Some(id) = input.id {
+        if let Some(existing) = db.long_term_todos.iter_mut().find(|t| t.id == id) {
+            let old_subtasks = existing.subtasks.clone();
+            let next_subtasks: Vec<LongTermSubtask> = input
+                .subtasks
+                .into_iter()
+                .filter_map(|sub| {
+                    let sub_title = sub.title.trim().to_string();
+                    if sub_title.is_empty() {
+                        return None;
+                    }
+                    if let Some(sub_id) = sub.id {
+                        if let Some(prev) = old_subtasks.iter().find(|o| o.id == sub_id) {
+                            let completed_at = if sub.completed {
+                                prev.completed_at.clone().or_else(|| Some(now.clone()))
+                            } else {
+                                None
+                            };
+                            if prev.completed != sub.completed {
+                                synced_subtasks.push((id.clone(), sub_id.clone(), sub.completed));
+                            }
+                            return Some(LongTermSubtask {
+                                id: sub_id,
+                                title: sub_title,
+                                completed: sub.completed,
+                                created_at: prev.created_at.clone(),
+                                completed_at,
+                            });
+                        }
+                    }
+                    Some(LongTermSubtask {
+                        id: Uuid::new_v4().to_string(),
+                        title: sub_title,
+                        completed: sub.completed,
+                        created_at: now.clone(),
+                        completed_at: if sub.completed {
+                            Some(now.clone())
+                        } else {
+                            None
+                        },
+                    })
+                })
+                .collect();
+
+            existing.title = title;
+            existing.note = input.note.trim().to_string();
+            existing.priority = input.priority;
+            existing.tags = clean_tags;
+            existing.start_date = clean_start;
+            existing.target_date = clean_target;
+            existing.progress = input.progress.min(100);
+            existing.subtasks = next_subtasks;
+            recompute_long_term_progress(existing);
+            apply_long_term_status(existing, input.status, &now);
+        } else {
+            return Err("未找到指定的长期任务".to_string());
+        }
+    } else {
+        let next_order = db
+            .long_term_todos
+            .iter()
+            .map(|t| t.order)
+            .max()
+            .unwrap_or(-1)
+            + 1;
+        let subtasks: Vec<LongTermSubtask> = input
+            .subtasks
+            .into_iter()
+            .filter_map(|sub| {
+                let sub_title = sub.title.trim().to_string();
+                if sub_title.is_empty() {
+                    return None;
+                }
+                Some(LongTermSubtask {
+                    id: Uuid::new_v4().to_string(),
+                    title: sub_title,
+                    completed: sub.completed,
+                    created_at: now.clone(),
+                    completed_at: if sub.completed {
+                        Some(now.clone())
+                    } else {
+                        None
+                    },
+                })
+            })
+            .collect();
+
+        let mut todo = LongTermTodo {
+            id: Uuid::new_v4().to_string(),
+            title,
+            note: input.note.trim().to_string(),
+            status: input.status.clone(),
+            priority: input.priority,
+            tags: clean_tags,
+            start_date: clean_start,
+            target_date: clean_target,
+            progress: input.progress.min(100),
+            subtasks,
+            order: next_order,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+            completed_at: None,
+        };
+        recompute_long_term_progress(&mut todo);
+        apply_long_term_status(&mut todo, input.status, &now);
+        db.long_term_todos.push(todo);
+    }
+
+    let today = today_str();
+    for (lt_id, sub_id, completed) in synced_subtasks {
+        sync_daily_from_subtask_toggle(&mut db, &lt_id, &sub_id, completed, &today);
+    }
+
+    db.long_term_todos.sort_by_key(|t| t.order);
+    let cloned = db.long_term_todos.clone();
+    state.save_db_locked(&db)?;
+    Ok(cloned)
+}
+
+#[tauri::command]
+fn delete_long_term_todo(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<Vec<LongTermTodo>, String> {
+    let mut db = state.db.lock().map_err(|e| format!("锁定数据失败: {e}"))?;
+    db.long_term_todos.retain(|t| t.id != id);
+    db.long_term_todos.sort_by_key(|t| t.order);
+    let cloned = db.long_term_todos.clone();
+    state.save_db_locked(&db)?;
+    Ok(cloned)
+}
+
+#[tauri::command]
+fn update_long_term_status(
+    state: State<'_, AppState>,
+    id: String,
+    status: LongTermStatus,
+) -> Result<Vec<LongTermTodo>, String> {
+    let mut db = state.db.lock().map_err(|e| format!("锁定数据失败: {e}"))?;
+    let now = now_iso();
+    let todo = db
+        .long_term_todos
+        .iter_mut()
+        .find(|t| t.id == id)
+        .ok_or_else(|| "未找到指定的长期任务".to_string())?;
+    apply_long_term_status(todo, status, &now);
+    db.long_term_todos.sort_by_key(|t| t.order);
+    let cloned = db.long_term_todos.clone();
+    state.save_db_locked(&db)?;
+    Ok(cloned)
+}
+
+#[tauri::command]
+fn update_long_term_progress(
+    state: State<'_, AppState>,
+    id: String,
+    progress: u8,
+) -> Result<Vec<LongTermTodo>, String> {
+    let mut db = state.db.lock().map_err(|e| format!("锁定数据失败: {e}"))?;
+    let now = now_iso();
+    let todo = db
+        .long_term_todos
+        .iter_mut()
+        .find(|t| t.id == id)
+        .ok_or_else(|| "未找到指定的长期任务".to_string())?;
+    if !todo.subtasks.is_empty() {
+        return Err("包含子步骤的任务会自动根据子步骤计算进度".to_string());
+    }
+    let clamped = progress.min(100);
+    todo.progress = clamped;
+    if clamped > 0 && todo.status == LongTermStatus::NotStarted {
+        todo.status = LongTermStatus::InProgress;
+    } else if clamped < 100 && todo.status == LongTermStatus::Completed {
+        todo.status = LongTermStatus::InProgress;
+        todo.completed_at = None;
+    }
+    todo.updated_at = now;
+    db.long_term_todos.sort_by_key(|t| t.order);
+    let cloned = db.long_term_todos.clone();
+    state.save_db_locked(&db)?;
+    Ok(cloned)
+}
+
+#[tauri::command]
+fn toggle_long_term_subtask(
+    state: State<'_, AppState>,
+    id: String,
+    subtask_id: String,
+) -> Result<Vec<LongTermTodo>, String> {
+    let mut db = state.db.lock().map_err(|e| format!("锁定数据失败: {e}"))?;
+    let now = now_iso();
+    let next_completed = {
+        let todo = db
+            .long_term_todos
+            .iter_mut()
+            .find(|t| t.id == id)
+            .ok_or_else(|| "未找到指定的长期任务".to_string())?;
+        let sub = todo
+            .subtasks
+            .iter_mut()
+            .find(|s| s.id == subtask_id)
+            .ok_or_else(|| "未找到指定的子步骤".to_string())?;
+        sub.completed = !sub.completed;
+        sub.completed_at = if sub.completed {
+            Some(now.clone())
+        } else {
+            None
+        };
+        let state_after = sub.completed;
+        recompute_long_term_progress(todo);
+        if state_after && todo.status == LongTermStatus::NotStarted {
+            todo.status = LongTermStatus::InProgress;
+        } else if !state_after && todo.status == LongTermStatus::Completed {
+            todo.status = LongTermStatus::InProgress;
+            todo.completed_at = None;
+        }
+        todo.updated_at = now;
+        state_after
+    };
+
+    let today = today_str();
+    sync_daily_from_subtask_toggle(&mut db, &id, &subtask_id, next_completed, &today);
+
+    db.long_term_todos.sort_by_key(|t| t.order);
+    let cloned = db.long_term_todos.clone();
+    state.save_db_locked(&db)?;
+    Ok(cloned)
+}
+
+#[tauri::command]
+fn add_long_term_subtask(
+    state: State<'_, AppState>,
+    id: String,
+    title: String,
+) -> Result<Vec<LongTermTodo>, String> {
+    let clean_title = title.trim().to_string();
+    if clean_title.is_empty() {
+        return Err("子步骤标题不能为空".to_string());
+    }
+    let mut db = state.db.lock().map_err(|e| format!("锁定数据失败: {e}"))?;
+    let now = now_iso();
+    let todo = db
+        .long_term_todos
+        .iter_mut()
+        .find(|t| t.id == id)
+        .ok_or_else(|| "未找到指定的长期任务".to_string())?;
+    todo.subtasks.push(LongTermSubtask {
+        id: Uuid::new_v4().to_string(),
+        title: clean_title,
+        completed: false,
+        created_at: now.clone(),
+        completed_at: None,
+    });
+    recompute_long_term_progress(todo);
+    if todo.status == LongTermStatus::Completed {
+        todo.status = LongTermStatus::InProgress;
+        todo.completed_at = None;
+    }
+    todo.updated_at = now;
+    db.long_term_todos.sort_by_key(|t| t.order);
+    let cloned = db.long_term_todos.clone();
+    state.save_db_locked(&db)?;
+    Ok(cloned)
+}
+
+#[tauri::command]
+fn delete_long_term_subtask(
+    state: State<'_, AppState>,
+    id: String,
+    subtask_id: String,
+) -> Result<Vec<LongTermTodo>, String> {
+    let mut db = state.db.lock().map_err(|e| format!("锁定数据失败: {e}"))?;
+    let now = now_iso();
+    let todo = db
+        .long_term_todos
+        .iter_mut()
+        .find(|t| t.id == id)
+        .ok_or_else(|| "未找到指定的长期任务".to_string())?;
+    todo.subtasks.retain(|s| s.id != subtask_id);
+    recompute_long_term_progress(todo);
+    todo.updated_at = now;
+    db.long_term_todos.sort_by_key(|t| t.order);
+    let cloned = db.long_term_todos.clone();
+    state.save_db_locked(&db)?;
+    Ok(cloned)
+}
+
+#[tauri::command]
+fn reorder_long_term_todos(
+    state: State<'_, AppState>,
+    ordered_ids: Vec<String>,
+) -> Result<Vec<LongTermTodo>, String> {
+    let mut db = state.db.lock().map_err(|e| format!("锁定数据失败: {e}"))?;
+    for (idx, id) in ordered_ids.iter().enumerate() {
+        if let Some(todo) = db.long_term_todos.iter_mut().find(|t| &t.id == id) {
+            todo.order = idx as i32;
+        }
+    }
+    db.long_term_todos.sort_by_key(|t| t.order);
+    let cloned = db.long_term_todos.clone();
+    state.save_db_locked(&db)?;
+    Ok(cloned)
+}
+
+#[derive(Debug, Deserialize)]
+struct PushLongTermToDailyInput {
+    date: String,
+    long_term_id: String,
+    #[serde(default)]
+    subtask_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct PushLongTermResult {
+    page: DailyPage,
+    added: bool,
+    long_term_todos: Vec<LongTermTodo>,
+}
+
+#[tauri::command]
+fn push_long_term_to_daily(
+    state: State<'_, AppState>,
+    input: PushLongTermToDailyInput,
+) -> Result<PushLongTermResult, String> {
+    let mut db = state.db.lock().map_err(|e| format!("锁定数据失败: {e}"))?;
+    let (page, added) = push_long_term_to_daily_inner(
+        &mut db,
+        &input.date,
+        &input.long_term_id,
+        input.subtask_id.as_deref(),
+    )?;
+    db.long_term_todos.sort_by_key(|t| t.order);
+    let long_term_todos = db.long_term_todos.clone();
+    state.save_db_locked(&db)?;
+    Ok(PushLongTermResult {
+        page,
+        added,
+        long_term_todos,
+    })
 }
 
 // ==================== AI & Summary Commands ====================
@@ -734,6 +1162,8 @@ async fn confirm_screenshot_crop(
                                     tags: t.tags.clone(),
                                     source: TodoSource::ScreenshotAi,
                                     template_id: None,
+                                    long_term_id: None,
+                                    long_term_subtask_id: None,
                                     time_hint: t.time_hint.clone(),
                                     created_at: now_iso(),
                                     completed_at: None,
@@ -845,6 +1275,8 @@ fn commit_extracted_todos(
                 tags: t.tags.clone(),
                 source: TodoSource::ScreenshotAi,
                 template_id: None,
+                long_term_id: None,
+                long_term_subtask_id: None,
                 time_hint: t.time_hint.clone(),
                 created_at: now_iso(),
                 completed_at: None,
@@ -1127,6 +1559,16 @@ pub fn run() {
             upsert_fixed_template,
             delete_fixed_template,
             reorder_fixed_templates,
+            list_long_term_todos,
+            upsert_long_term_todo,
+            delete_long_term_todo,
+            update_long_term_status,
+            update_long_term_progress,
+            toggle_long_term_subtask,
+            add_long_term_subtask,
+            delete_long_term_subtask,
+            reorder_long_term_todos,
+            push_long_term_to_daily,
             test_ai_connection,
             list_summaries,
             get_period_stats,

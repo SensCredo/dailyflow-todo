@@ -2,6 +2,7 @@ import React, { useMemo, useState } from "react";
 import {
   ArrowRight,
   Calendar as CalendarIcon,
+  CalendarPlus,
   Camera,
   Check,
   ChevronLeft,
@@ -14,13 +15,21 @@ import {
   Search,
   Sparkles,
   Tag,
+  Target,
   Trash2,
   X,
 } from "lucide-react";
-import type { DailyPage, DateOverview, Priority, TodoItem } from "../types";
+import type {
+  DailyPage,
+  DateOverview,
+  LongTermTodo,
+  Priority,
+  TodoItem,
+} from "../types";
 import {
   addDays,
   formatDateDisplay,
+  formatDeadlineMeta,
   getMonthCalendarDays,
   getTodayStr,
   parseDateStr,
@@ -30,6 +39,7 @@ interface DailyViewProps {
   date: string;
   page: DailyPage | null;
   overviews: DateOverview[];
+  longTermTodos: LongTermTodo[];
   loading: boolean;
   shortcutLabel: string;
   onSelectDate: (date: string) => void;
@@ -54,6 +64,11 @@ interface DailyViewProps {
   onCarryOverTomorrow: () => Promise<void>;
   onStartCapture: () => void;
   onOpenDailySummary: (date: string) => void;
+  onPushLongTermToDaily: (
+    longTermId: string,
+    subtaskId?: string | null
+  ) => Promise<void>;
+  onOpenLongTermTask: (longTermId?: string) => void;
 }
 
 const PRIORITY_META: Record<
@@ -81,6 +96,7 @@ export const DailyView: React.FC<DailyViewProps> = ({
   date,
   page,
   overviews,
+  longTermTodos,
   loading,
   shortcutLabel,
   onSelectDate,
@@ -92,6 +108,8 @@ export const DailyView: React.FC<DailyViewProps> = ({
   onCarryOverTomorrow,
   onStartCapture,
   onOpenDailySummary,
+  onPushLongTermToDaily,
+  onOpenLongTermTask,
 }) => {
   const [title, setTitle] = useState("");
   const [note, setNote] = useState("");
@@ -102,7 +120,7 @@ export const DailyView: React.FC<DailyViewProps> = ({
 
   const [filter, setFilter] = useState<"all" | "pending" | "completed">("all");
   const [sourceFilter, setSourceFilter] = useState<
-    "all" | "fixed" | "screenshot_ai" | "manual"
+    "all" | "fixed" | "long_term" | "screenshot_ai" | "manual"
   >("all");
   const [searchQuery, setSearchQuery] = useState("");
 
@@ -220,6 +238,35 @@ export const DailyView: React.FC<DailyViewProps> = ({
   };
 
   const today = getTodayStr();
+
+  const activeLongTermTasks = useMemo(() => {
+    const pRank: Record<Priority, number> = { high: 0, medium: 1, low: 2 };
+    return longTermTodos
+      .filter((t) => t.status === "in_progress")
+      .slice()
+      .sort((a, b) => {
+        const aDate = a.target_date || "9999-12-31";
+        const bDate = b.target_date || "9999-12-31";
+        if (aDate !== bDate) return aDate.localeCompare(bDate);
+        if (pRank[a.priority] !== pRank[b.priority]) {
+          return pRank[a.priority] - pRank[b.priority];
+        }
+        return a.order - b.order;
+      });
+  }, [longTermTodos]);
+
+  const pageLinkedKeys = useMemo(() => {
+    const set = new Set<string>();
+    for (const item of items) {
+      if (!item.long_term_id) continue;
+      if (item.long_term_subtask_id) {
+        set.add(`${item.long_term_id}::${item.long_term_subtask_id}`);
+      } else {
+        set.add(`${item.long_term_id}::whole`);
+      }
+    }
+    return set;
+  }, [items]);
 
   return (
     <div className="flex h-full overflow-hidden">
@@ -436,6 +483,7 @@ export const DailyView: React.FC<DailyViewProps> = ({
                     e.target.value as
                       | "all"
                       | "fixed"
+                      | "long_term"
                       | "screenshot_ai"
                       | "manual"
                   )
@@ -444,6 +492,7 @@ export const DailyView: React.FC<DailyViewProps> = ({
               >
                 <option value="all">全部来源</option>
                 <option value="fixed">每日固定</option>
+                <option value="long_term">长期任务</option>
                 <option value="screenshot_ai">截图 AI</option>
                 <option value="manual">手动创建</option>
               </select>
@@ -592,6 +641,19 @@ export const DailyView: React.FC<DailyViewProps> = ({
                             <Repeat className="w-2.5 h-2.5" />
                             每日固定
                           </span>
+                        )}
+                        {item.source === "long_term" && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onOpenLongTermTask(item.long_term_id ?? undefined)
+                            }
+                            className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10px] font-medium bg-teal-50 text-teal-700 border border-teal-200/80 hover:bg-teal-100 transition"
+                            title="点击查看对应的长期任务"
+                          >
+                            <Target className="w-2.5 h-2.5" />
+                            长期任务
+                          </button>
                         )}
                         {item.source === "screenshot_ai" && (
                           <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10px] font-medium bg-violet-50 text-violet-700 border border-violet-100">
@@ -778,6 +840,145 @@ export const DailyView: React.FC<DailyViewProps> = ({
               </div>
             </div>
           </div>
+        </div>
+
+        {/* Active Long-Term Tasks Quick Card */}
+        <div className="rounded-xl bg-slate-50 border border-slate-200/80 p-3.5 space-y-2.5">
+          <div className="flex items-center justify-between">
+            <div className="text-xs font-semibold text-slate-700 flex items-center gap-1.5">
+              <Target className="w-3.5 h-3.5 text-teal-600" />
+              进行中的长期任务
+              {activeLongTermTasks.length > 0 && (
+                <span className="px-1.5 py-0.2 rounded-full bg-teal-100 text-teal-700 text-[10px] font-semibold">
+                  {activeLongTermTasks.length}
+                </span>
+              )}
+            </div>
+            <button
+              type="button"
+              onClick={() => onOpenLongTermTask()}
+              className="text-[11px] font-medium text-indigo-600 hover:text-indigo-800 transition"
+            >
+              全部
+            </button>
+          </div>
+
+          {activeLongTermTasks.length === 0 ? (
+            <div className="bg-white rounded-lg border border-dashed border-slate-200 p-3 text-center space-y-1.5">
+              <p className="text-[11px] text-slate-400">
+                暂无进行中的长期任务
+              </p>
+              <button
+                type="button"
+                onClick={() => onOpenLongTermTask()}
+                className="text-[11px] font-medium text-teal-600 hover:text-teal-700"
+              >
+                去配置长期目标 →
+              </button>
+            </div>
+          ) : (
+            <div className="space-y-2">
+              {activeLongTermTasks.slice(0, 3).map((lt) => {
+                const deadline = formatDeadlineMeta(lt.target_date, lt.status);
+                const nextSubtask = lt.subtasks.find((s) => !s.completed);
+                const linkKey = nextSubtask
+                  ? `${lt.id}::${nextSubtask.id}`
+                  : `${lt.id}::whole`;
+                const alreadyAdded = pageLinkedKeys.has(linkKey);
+
+                return (
+                  <div
+                    key={lt.id}
+                    className="bg-white rounded-lg border border-slate-100 hover:border-teal-200 p-2.5 space-y-1.5 transition"
+                  >
+                    <div className="flex items-start justify-between gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => onOpenLongTermTask(lt.id)}
+                        className="text-left text-xs font-medium text-slate-800 hover:text-teal-700 line-clamp-1 flex-1"
+                        title={lt.title}
+                      >
+                        {lt.title}
+                      </button>
+                      {deadline.tone !== "none" && (
+                        <span
+                          className={`px-1.5 py-0.5 rounded text-[9px] font-medium shrink-0 ${
+                            deadline.tone === "overdue"
+                              ? "bg-rose-50 text-rose-600"
+                              : deadline.tone === "urgent"
+                              ? "bg-amber-50 text-amber-700"
+                              : "bg-sky-50 text-sky-700"
+                          }`}
+                        >
+                          {deadline.label}
+                        </span>
+                      )}
+                    </div>
+
+                    {nextSubtask && (
+                      <div
+                        className="text-[10px] text-slate-400 truncate"
+                        title={`下一步：${nextSubtask.title}`}
+                      >
+                        下一步：{nextSubtask.title}
+                      </div>
+                    )}
+
+                    <div className="flex items-center gap-2 pt-0.5">
+                      <div className="flex-1 h-1.5 bg-slate-100 rounded-full overflow-hidden">
+                        <div
+                          className="h-full bg-gradient-to-r from-teal-500 to-indigo-500 rounded-full"
+                          style={{ width: `${lt.progress}%` }}
+                        />
+                      </div>
+                      <span className="text-[10px] text-slate-500 font-medium tabular-nums">
+                        {lt.progress}%
+                      </span>
+                      <button
+                        type="button"
+                        disabled={alreadyAdded}
+                        onClick={() =>
+                          onPushLongTermToDaily(
+                            lt.id,
+                            nextSubtask?.id ?? null
+                          )
+                        }
+                        className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10px] font-medium transition shrink-0 ${
+                          alreadyAdded
+                            ? "bg-slate-100 text-slate-400 cursor-default"
+                            : "bg-teal-50 hover:bg-teal-100 text-teal-700"
+                        }`}
+                        title={
+                          alreadyAdded
+                            ? "已加入当前日期清单"
+                            : nextSubtask
+                            ? `将下一步「${nextSubtask.title}」加入${dateInfo.isToday ? "今日" : "当日"}清单`
+                            : `将此长期任务加入${dateInfo.isToday ? "今日" : "当日"}清单`
+                        }
+                      >
+                        <CalendarPlus className="w-2.5 h-2.5" />
+                        {alreadyAdded
+                          ? "已加入"
+                          : dateInfo.isToday
+                          ? "今日"
+                          : "加入"}
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+
+              {activeLongTermTasks.length > 3 && (
+                <button
+                  type="button"
+                  onClick={() => onOpenLongTermTask()}
+                  className="w-full py-1 text-[11px] text-slate-500 hover:text-indigo-600 text-center transition"
+                >
+                  还有 {activeLongTermTasks.length - 3} 项进行中，查看全部 →
+                </button>
+              )}
+            </div>
+          )}
         </div>
       </aside>
     </div>

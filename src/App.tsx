@@ -9,12 +9,14 @@ import {
   Repeat,
   Settings as SettingsIcon,
   Sparkles,
+  Target,
   X,
 } from "lucide-react";
 import { api } from "./api";
 import { CaptureHistoryView } from "./components/CaptureHistoryView";
 import { DailyView } from "./components/DailyView";
 import { FixedTemplatesView } from "./components/FixedTemplatesView";
+import { LongTermView } from "./components/LongTermView";
 import { ScreenshotReviewModal } from "./components/ScreenshotReviewModal";
 import { SettingsView } from "./components/SettingsView";
 import { SummariesView } from "./components/SummariesView";
@@ -27,6 +29,8 @@ import type {
   DailyPage,
   DateOverview,
   FixedTodoTemplate,
+  LongTermStatus,
+  LongTermTodo,
   Priority,
   RecurrenceRule,
   ShortcutStatus,
@@ -34,7 +38,13 @@ import type {
 } from "./types";
 import { addDays, getTodayStr } from "./utils/date";
 
-type NavKey = "daily" | "fixed" | "summaries" | "capture" | "settings";
+type NavKey =
+  | "daily"
+  | "long_term"
+  | "fixed"
+  | "summaries"
+  | "capture"
+  | "settings";
 
 interface Toast {
   id: number;
@@ -66,9 +76,14 @@ export const App: React.FC = () => {
   const [nav, setNav] = useState<NavKey>("daily");
   const [selectedDate, setSelectedDate] = useState<string>(getTodayStr());
   const [dailyPage, setDailyPage] = useState<DailyPage | null>(null);
+  const [todayPage, setTodayPage] = useState<DailyPage | null>(null);
   const [loadingPage, setLoadingPage] = useState(true);
   const [overviews, setOverviews] = useState<DateOverview[]>([]);
   const [templates, setTemplates] = useState<FixedTodoTemplate[]>([]);
+  const [longTermTodos, setLongTermTodos] = useState<LongTermTodo[]>([]);
+  const [highlightLongTermId, setHighlightLongTermId] = useState<string | null>(
+    null
+  );
   const [summaries, setSummaries] = useState<SummaryRecord[]>([]);
   const [summaryInitialTab, setSummaryInitialTab] = useState<
     "daily" | "weekly"
@@ -108,6 +123,9 @@ export const App: React.FC = () => {
           api.listDateOverviews(),
         ]);
         setDailyPage(page);
+        if (date === getTodayStr()) {
+          setTodayPage(page);
+        }
         setOverviews(ovs);
       } catch (err) {
         notify(`加载清单失败: ${err}`, "error");
@@ -120,15 +138,21 @@ export const App: React.FC = () => {
 
   const refreshAllMeta = useCallback(async () => {
     try {
-      const [tpls, sums, hist, cfg, scStatus, ovs] = await Promise.all([
-        api.listFixedTemplates(),
-        api.listSummaries(),
-        api.listCaptureHistory(),
-        api.getSettings(),
-        api.getShortcutStatus(),
-        api.listDateOverviews(),
-      ]);
+      const today = getTodayStr();
+      const [tpls, ltTodos, todayPg, sums, hist, cfg, scStatus, ovs] =
+        await Promise.all([
+          api.listFixedTemplates(),
+          api.listLongTermTodos(),
+          api.getDailyPage(today),
+          api.listSummaries(),
+          api.listCaptureHistory(),
+          api.getSettings(),
+          api.getShortcutStatus(),
+          api.listDateOverviews(),
+        ]);
       setTemplates(tpls);
+      setLongTermTodos(ltTodos);
+      setTodayPage(todayPg);
       setSummaries(sums);
       setCaptureHistory(hist);
       setSettings(cfg);
@@ -236,10 +260,17 @@ export const App: React.FC = () => {
   };
 
   const handleToggleTodo = async (id: string) => {
+    const toggledItem = dailyPage?.items.find((i) => i.id === id);
     try {
       const updated = await api.toggleTodo(selectedDate, id);
       setDailyPage(updated);
+      if (selectedDate === getTodayStr()) {
+        setTodayPage(updated);
+      }
       setOverviews(await api.listDateOverviews());
+      if (toggledItem?.long_term_id) {
+        setLongTermTodos(await api.listLongTermTodos());
+      }
     } catch (err) {
       notify(String(err), "error");
     }
@@ -249,6 +280,9 @@ export const App: React.FC = () => {
     try {
       const updated = await api.deleteTodo(selectedDate, id);
       setDailyPage(updated);
+      if (selectedDate === getTodayStr()) {
+        setTodayPage(updated);
+      }
       setOverviews(await api.listDateOverviews());
     } catch (err) {
       notify(String(err), "error");
@@ -280,6 +314,9 @@ export const App: React.FC = () => {
     try {
       const nextDay = addDays(selectedDate, 1);
       const count = await api.carryOverPendingTodos(selectedDate, nextDay);
+      if (nextDay === getTodayStr()) {
+        setTodayPage(await api.getDailyPage(nextDay));
+      }
       setOverviews(await api.listDateOverviews());
       notify(
         count > 0
@@ -329,6 +366,159 @@ export const App: React.FC = () => {
     } catch (err) {
       notify(String(err), "error");
     }
+  };
+
+  // Long-Term TODO handlers
+  const refreshTodayAndCurrentPages = useCallback(async () => {
+    const today = getTodayStr();
+    const [todayPg, ovs] = await Promise.all([
+      api.getDailyPage(today),
+      api.listDateOverviews(),
+    ]);
+    setTodayPage(todayPg);
+    setOverviews(ovs);
+    if (selectedDate === today) {
+      setDailyPage(todayPg);
+    } else if (selectedDate > today) {
+      setDailyPage(await api.getDailyPage(selectedDate));
+    }
+  }, [selectedDate]);
+
+  const handleUpsertLongTermTodo = async (input: {
+    id?: string | null;
+    title: string;
+    note: string;
+    status: LongTermStatus;
+    priority: Priority;
+    tags: string[];
+    start_date: string | null;
+    target_date: string | null;
+    progress: number;
+    subtasks: Array<{ id?: string | null; title: string; completed: boolean }>;
+  }) => {
+    try {
+      const next = await api.upsertLongTermTodo(input);
+      setLongTermTodos(next);
+      if (input.id) {
+        await refreshTodayAndCurrentPages();
+      }
+      notify(input.id ? "长期任务已更新" : "长期任务已创建", "success");
+    } catch (err) {
+      notify(String(err), "error");
+    }
+  };
+
+  const handleDeleteLongTermTodo = async (id: string) => {
+    try {
+      const next = await api.deleteLongTermTodo(id);
+      setLongTermTodos(next);
+      notify("已删除长期任务", "info");
+    } catch (err) {
+      notify(String(err), "error");
+    }
+  };
+
+  const handleUpdateLongTermStatus = async (
+    id: string,
+    status: LongTermStatus
+  ) => {
+    try {
+      const next = await api.updateLongTermStatus(id, status);
+      setLongTermTodos(next);
+      const labelMap: Record<LongTermStatus, string> = {
+        in_progress: "进行中",
+        not_started: "未开始",
+        paused: "已暂停",
+        completed: "已完成",
+      };
+      notify(`任务状态已更新为「${labelMap[status]}」`, "success");
+    } catch (err) {
+      notify(String(err), "error");
+    }
+  };
+
+  const handleUpdateLongTermProgress = async (id: string, progress: number) => {
+    try {
+      const next = await api.updateLongTermProgress(id, progress);
+      setLongTermTodos(next);
+    } catch (err) {
+      notify(String(err), "error");
+    }
+  };
+
+  const handleToggleLongTermSubtask = async (id: string, subtaskId: string) => {
+    try {
+      const next = await api.toggleLongTermSubtask(id, subtaskId);
+      setLongTermTodos(next);
+      await refreshTodayAndCurrentPages();
+    } catch (err) {
+      notify(String(err), "error");
+    }
+  };
+
+  const handleAddLongTermSubtask = async (id: string, title: string) => {
+    try {
+      const next = await api.addLongTermSubtask(id, title);
+      setLongTermTodos(next);
+    } catch (err) {
+      notify(String(err), "error");
+    }
+  };
+
+  const handleDeleteLongTermSubtask = async (id: string, subtaskId: string) => {
+    try {
+      const next = await api.deleteLongTermSubtask(id, subtaskId);
+      setLongTermTodos(next);
+    } catch (err) {
+      notify(String(err), "error");
+    }
+  };
+
+  const handleReorderLongTermTodos = async (orderedIds: string[]) => {
+    try {
+      const next = await api.reorderLongTermTodos(orderedIds);
+      setLongTermTodos(next);
+    } catch (err) {
+      notify(String(err), "error");
+    }
+  };
+
+  const handlePushLongTermToDaily = async (
+    longTermId: string,
+    subtaskId: string | null = null,
+    targetDate: string = getTodayStr()
+  ) => {
+    try {
+      const res = await api.pushLongTermToDaily({
+        date: targetDate,
+        long_term_id: longTermId,
+        subtask_id: subtaskId,
+      });
+      setLongTermTodos(res.long_term_todos);
+      if (targetDate === selectedDate) {
+        setDailyPage(res.page);
+      }
+      if (targetDate === getTodayStr()) {
+        setTodayPage(res.page);
+      }
+      setOverviews(await api.listDateOverviews());
+      const dateLabel = targetDate === getTodayStr() ? "今日" : targetDate;
+      notify(
+        res.added
+          ? `已加入${dateLabel}清单`
+          : `该项已在${dateLabel}清单中`,
+        res.added ? "success" : "info"
+      );
+    } catch (err) {
+      notify(String(err), "error");
+    }
+  };
+
+  const handleOpenLongTermTask = (longTermId?: string) => {
+    if (longTermId) {
+      setHighlightLongTermId(longTermId);
+    }
+    setNav("long_term");
   };
 
   // Settings handler
@@ -389,6 +579,14 @@ export const App: React.FC = () => {
       key: "daily",
       label: "每日清单",
       icon: <CalendarDays className="w-4 h-4" />,
+    },
+    {
+      key: "long_term",
+      label: "长期任务",
+      icon: <Target className="w-4 h-4" />,
+      badge: String(
+        longTermTodos.filter((t) => t.status === "in_progress").length
+      ),
     },
     {
       key: "fixed",
@@ -528,6 +726,7 @@ export const App: React.FC = () => {
             date={selectedDate}
             page={dailyPage}
             overviews={overviews}
+            longTermTodos={longTermTodos}
             loading={loadingPage}
             shortcutLabel={settings.screenshot_shortcut}
             onSelectDate={setSelectedDate}
@@ -543,6 +742,36 @@ export const App: React.FC = () => {
               setSummaryInitialDate(d);
               setNav("summaries");
             }}
+            onPushLongTermToDaily={(ltId, subId) =>
+              handlePushLongTermToDaily(ltId, subId ?? null, selectedDate)
+            }
+            onOpenLongTermTask={handleOpenLongTermTask}
+          />
+        )}
+
+        {nav === "long_term" && (
+          <LongTermView
+            todos={longTermTodos}
+            todayLinkedItems={(todayPage?.items ?? []).filter(
+              (i) => i.source === "long_term"
+            )}
+            highlightId={highlightLongTermId}
+            onClearHighlight={() => setHighlightLongTermId(null)}
+            onUpsert={handleUpsertLongTermTodo}
+            onDelete={handleDeleteLongTermTodo}
+            onUpdateStatus={handleUpdateLongTermStatus}
+            onUpdateProgress={handleUpdateLongTermProgress}
+            onToggleSubtask={handleToggleLongTermSubtask}
+            onAddSubtask={handleAddLongTermSubtask}
+            onDeleteSubtask={handleDeleteLongTermSubtask}
+            onReorder={handleReorderLongTermTodos}
+            onPushToDaily={(ltId, subId, targetDate) =>
+              handlePushLongTermToDaily(
+                ltId,
+                subId ?? null,
+                targetDate ?? getTodayStr()
+              )
+            }
           />
         )}
 

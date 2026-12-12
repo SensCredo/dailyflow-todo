@@ -1,6 +1,6 @@
 use crate::models::{
-    AppDatabase, DailyPage, DateOverview, DayStat, FixedTodoTemplate, Priority, RecurrenceRule,
-    SummaryStats, TodoItem, TodoSource,
+    AppDatabase, DailyPage, DateOverview, DayStat, FixedTodoTemplate, LongTermStatus, LongTermTodo,
+    Priority, RecurrenceRule, SummaryStats, TodoItem, TodoSource,
 };
 use chrono::{Datelike, Duration, Local, NaiveDate, Weekday};
 use std::fs;
@@ -184,6 +184,8 @@ pub fn ensure_daily_page_inner(
                     tags: tpl.tags.clone(),
                     source: TodoSource::Fixed,
                     template_id: Some(tpl.id.clone()),
+                    long_term_id: None,
+                    long_term_subtask_id: None,
                     time_hint: tpl.time_hint.clone(),
                     created_at: now_iso(),
                     completed_at: None,
@@ -325,6 +327,191 @@ pub fn build_date_overviews(db: &AppDatabase) -> Vec<DateOverview> {
         .collect()
 }
 
+/// Recomputes progress from subtasks when subtasks exist; otherwise clamps manual progress to 0..=100.
+pub fn recompute_long_term_progress(todo: &mut LongTermTodo) {
+    if todo.subtasks.is_empty() {
+        todo.progress = todo.progress.min(100);
+    } else {
+        let total = todo.subtasks.len();
+        let done = todo.subtasks.iter().filter(|s| s.completed).count();
+        let pct = ((done * 100) + (total / 2)) / total;
+        todo.progress = (pct as u8).min(100);
+    }
+}
+
+/// Updates status and keeps `completed_at` and manual progress consistent.
+pub fn apply_long_term_status(todo: &mut LongTermTodo, status: LongTermStatus, now: &str) {
+    todo.status = status.clone();
+    match status {
+        LongTermStatus::Completed => {
+            if todo.completed_at.is_none() {
+                todo.completed_at = Some(now.to_string());
+            }
+            if todo.subtasks.is_empty() {
+                todo.progress = 100;
+            }
+        }
+        LongTermStatus::NotStarted => {
+            todo.completed_at = None;
+            if todo.subtasks.is_empty() {
+                todo.progress = 0;
+            }
+        }
+        LongTermStatus::InProgress | LongTermStatus::Paused => {
+            todo.completed_at = None;
+        }
+    }
+    todo.updated_at = now.to_string();
+}
+
+/// Syncs a long-term task when its linked daily item is toggled in DailyView.
+pub fn sync_long_term_from_daily_toggle(
+    db: &mut AppDatabase,
+    long_term_id: &str,
+    subtask_id: Option<&str>,
+    completed: bool,
+) {
+    let now = now_iso();
+    if let Some(todo) = db.long_term_todos.iter_mut().find(|t| t.id == long_term_id) {
+        if let Some(sid) = subtask_id {
+            if let Some(sub) = todo.subtasks.iter_mut().find(|s| s.id == sid) {
+                sub.completed = completed;
+                sub.completed_at = if completed { Some(now.clone()) } else { None };
+                recompute_long_term_progress(todo);
+                if completed && todo.status == LongTermStatus::NotStarted {
+                    todo.status = LongTermStatus::InProgress;
+                } else if !completed && todo.status == LongTermStatus::Completed {
+                    todo.status = LongTermStatus::InProgress;
+                    todo.completed_at = None;
+                }
+                todo.updated_at = now;
+            }
+        } else if completed && todo.status == LongTermStatus::NotStarted {
+            todo.status = LongTermStatus::InProgress;
+            todo.updated_at = now;
+        }
+    }
+}
+
+/// Syncs matching linked daily items on `date >= min_date` when a subtask is toggled in LongTermView.
+pub fn sync_daily_from_subtask_toggle(
+    db: &mut AppDatabase,
+    long_term_id: &str,
+    subtask_id: &str,
+    completed: bool,
+    min_date: &str,
+) {
+    let now = now_iso();
+    for (date, page) in db.daily_pages.iter_mut() {
+        if date.as_str() < min_date {
+            continue;
+        }
+        let mut page_changed = false;
+        for item in page.items.iter_mut() {
+            if item.long_term_id.as_deref() == Some(long_term_id)
+                && item.long_term_subtask_id.as_deref() == Some(subtask_id)
+                && item.completed != completed
+            {
+                item.completed = completed;
+                item.completed_at = if completed { Some(now.clone()) } else { None };
+                page_changed = true;
+            }
+        }
+        if page_changed {
+            page.updated_at = now.clone();
+        }
+    }
+}
+
+/// Pushes a long-term task (or one of its subtasks) into the specified daily page.
+/// Returns `(updated_page, added)` where `added == false` means an identical linked item already exists on `date`.
+pub fn push_long_term_to_daily_inner(
+    db: &mut AppDatabase,
+    date: &str,
+    long_term_id: &str,
+    subtask_id: Option<&str>,
+) -> Result<(DailyPage, bool), String> {
+    let todo_snapshot = db
+        .long_term_todos
+        .iter()
+        .find(|t| t.id == long_term_id)
+        .cloned()
+        .ok_or_else(|| "未找到对应的长期任务".to_string())?;
+
+    let (title, note, linked_subtask_id, sub_completed) = if let Some(sid) = subtask_id {
+        let sub = todo_snapshot
+            .subtasks
+            .iter()
+            .find(|s| s.id == sid)
+            .ok_or_else(|| "未找到对应的子步骤".to_string())?;
+        (
+            format!("{} · {}", todo_snapshot.title, sub.title),
+            String::new(),
+            Some(sub.id.clone()),
+            sub.completed,
+        )
+    } else {
+        (
+            todo_snapshot.title.clone(),
+            todo_snapshot.note.clone(),
+            None,
+            false,
+        )
+    };
+
+    ensure_daily_page_inner(db, date, false);
+    let now = now_iso();
+
+    let already_exists = db
+        .daily_pages
+        .get(date)
+        .map(|page| {
+            page.items.iter().any(|item| {
+                item.long_term_id.as_deref() == Some(long_term_id)
+                    && item.long_term_subtask_id.as_deref() == linked_subtask_id.as_deref()
+            })
+        })
+        .unwrap_or(false);
+
+    if already_exists {
+        let page = db.daily_pages.get(date).cloned().unwrap();
+        return Ok((page, false));
+    }
+
+    if let Some(page) = db.daily_pages.get_mut(date) {
+        page.items.push(TodoItem {
+            id: Uuid::new_v4().to_string(),
+            title,
+            note,
+            completed: sub_completed,
+            priority: todo_snapshot.priority,
+            tags: todo_snapshot.tags,
+            source: TodoSource::LongTerm,
+            template_id: None,
+            long_term_id: Some(todo_snapshot.id.clone()),
+            long_term_subtask_id: linked_subtask_id,
+            time_hint: None,
+            created_at: now.clone(),
+            completed_at: if sub_completed {
+                Some(now.clone())
+            } else {
+                None
+            },
+        });
+        page.updated_at = now.clone();
+    }
+
+    if let Some(todo) = db.long_term_todos.iter_mut().find(|t| t.id == long_term_id) {
+        if todo.status == LongTermStatus::NotStarted {
+            todo.status = LongTermStatus::InProgress;
+            todo.updated_at = now;
+        }
+    }
+
+    let page = db.daily_pages.get(date).cloned().unwrap();
+    Ok((page, true))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -352,5 +539,86 @@ mod tests {
         assert_eq!(dates.len(), 7);
         assert_eq!(dates[0], "2026-12-07");
         assert_eq!(dates[6], "2026-12-13");
+    }
+
+    #[test]
+    fn legacy_database_json_deserializes_with_empty_long_term_todos() {
+        let legacy_json = r#"{
+            "daily_pages": {},
+            "fixed_templates": [],
+            "summaries": {},
+            "capture_history": []
+        }"#;
+        let db: AppDatabase = serde_json::from_str(legacy_json).expect("legacy json should parse");
+        assert!(db.long_term_todos.is_empty());
+    }
+
+    #[test]
+    fn long_term_push_and_bidirectional_subtask_sync() {
+        use crate::models::LongTermSubtask;
+
+        let mut db = AppDatabase::default();
+        let now = now_iso();
+        db.long_term_todos.push(LongTermTodo {
+            id: "lt-1".to_string(),
+            title: "Q2 架构重构".to_string(),
+            note: "分阶段上线".to_string(),
+            status: LongTermStatus::NotStarted,
+            priority: Priority::High,
+            tags: vec!["研发".to_string()],
+            start_date: Some("2026-12-01".to_string()),
+            target_date: Some("2026-12-31".to_string()),
+            progress: 0,
+            subtasks: vec![
+                LongTermSubtask {
+                    id: "sub-1".to_string(),
+                    title: "梳理核心接口".to_string(),
+                    completed: false,
+                    created_at: now.clone(),
+                    completed_at: None,
+                },
+                LongTermSubtask {
+                    id: "sub-2".to_string(),
+                    title: "编写迁移脚本".to_string(),
+                    completed: false,
+                    created_at: now.clone(),
+                    completed_at: None,
+                },
+            ],
+            order: 0,
+            created_at: now.clone(),
+            updated_at: now,
+            completed_at: None,
+        });
+
+        // Push subtask to daily page -> auto-promotes NotStarted to InProgress
+        let (page, added) =
+            push_long_term_to_daily_inner(&mut db, "2026-12-12", "lt-1", Some("sub-1"))
+                .expect("push should succeed");
+        assert!(added);
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].source, TodoSource::LongTerm);
+        assert_eq!(page.items[0].title, "Q2 架构重构 · 梳理核心接口");
+        assert_eq!(db.long_term_todos[0].status, LongTermStatus::InProgress);
+
+        // Second push of the same subtask on the same date is deduplicated
+        let (_page2, added_again) =
+            push_long_term_to_daily_inner(&mut db, "2026-12-12", "lt-1", Some("sub-1"))
+                .expect("dedup push should succeed");
+        assert!(!added_again);
+
+        // Toggling daily item syncs back to long-term subtask and recomputes progress to 50%
+        sync_long_term_from_daily_toggle(&mut db, "lt-1", Some("sub-1"), true);
+        assert!(db.long_term_todos[0].subtasks[0].completed);
+        assert_eq!(db.long_term_todos[0].progress, 50);
+
+        // Reverse sync from LongTermView updates today/future daily page items
+        sync_daily_from_subtask_toggle(&mut db, "lt-1", "sub-1", true, "2026-12-12");
+        assert!(db.daily_pages.get("2026-12-12").unwrap().items[0].completed);
+
+        // Historical date before min_date is not retroactively modified
+        push_long_term_to_daily_inner(&mut db, "2026-12-10", "lt-1", Some("sub-2")).unwrap();
+        sync_daily_from_subtask_toggle(&mut db, "lt-1", "sub-2", true, "2026-12-12");
+        assert!(!db.daily_pages.get("2026-12-10").unwrap().items[0].completed);
     }
 }
