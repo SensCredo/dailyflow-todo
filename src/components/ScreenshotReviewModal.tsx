@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from "react";
 import {
   AlertCircle,
+  CalendarDays,
   Camera,
   Check,
   FileText,
@@ -8,11 +9,17 @@ import {
   Plus,
   RefreshCw,
   Sparkles,
+  Target,
   Trash2,
   X,
 } from "lucide-react";
 import { api } from "../api";
-import type { AiExtractedTodo, Priority } from "../types";
+import type {
+  AiExtractedTodo,
+  CommitExtractedLongTermInput,
+  CommitExtractedResult,
+  Priority,
+} from "../types";
 import { getTodayStr } from "../utils/date";
 
 interface ScreenshotReviewModalProps {
@@ -21,11 +28,15 @@ interface ScreenshotReviewModalProps {
   aiConfigured: boolean;
   onClose: () => void;
   onGoToSettings: () => void;
-  onCommitted: (date: string, addedCount: number) => Promise<void>;
+  onCommitted: (date: string, result: CommitExtractedResult) => Promise<void>;
 }
+
+type CandidateDestination = "daily" | "long_term";
 
 interface EditableCandidate extends AiExtractedTodo {
   selected: boolean;
+  destination: CandidateDestination;
+  target_date: string;
 }
 
 export const ScreenshotReviewModal: React.FC<ScreenshotReviewModalProps> = ({
@@ -37,6 +48,8 @@ export const ScreenshotReviewModal: React.FC<ScreenshotReviewModalProps> = ({
   onCommitted,
 }) => {
   const [targetDate, setTargetDate] = useState(defaultDate || getTodayStr());
+  const [defaultDestination, setDefaultDestination] =
+    useState<CandidateDestination>("daily");
   const [analyzing, setAnalyzing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [recognizedText, setRecognizedText] = useState("");
@@ -59,6 +72,8 @@ export const ScreenshotReviewModal: React.FC<ScreenshotReviewModalProps> = ({
         (res.todos || []).map((t) => ({
           ...t,
           selected: true,
+          destination: defaultDestination,
+          target_date: "",
         }))
       );
     } catch (err) {
@@ -83,6 +98,13 @@ export const ScreenshotReviewModal: React.FC<ScreenshotReviewModalProps> = ({
     setCandidates((prev) => prev.filter((_, i) => i !== idx));
   };
 
+  const applyBatchDestination = (dest: CandidateDestination) => {
+    setDefaultDestination(dest);
+    setCandidates((prev) =>
+      prev.map((item) => ({ ...item, destination: dest }))
+    );
+  };
+
   const addBlankCandidate = () => {
     setCandidates((prev) => [
       ...prev,
@@ -93,29 +115,49 @@ export const ScreenshotReviewModal: React.FC<ScreenshotReviewModalProps> = ({
         tags: ["截图整理"],
         time_hint: null,
         selected: true,
+        destination: defaultDestination,
+        target_date: "",
       },
     ]);
   };
 
-  const selectedCount = candidates.filter(
+  const selectedCandidates = candidates.filter(
     (c) => c.selected && c.title.trim()
+  );
+  const selectedCount = selectedCandidates.length;
+  const dailySelectedCount = selectedCandidates.filter(
+    (c) => c.destination === "daily"
+  ).length;
+  const longTermSelectedCount = selectedCandidates.filter(
+    (c) => c.destination === "long_term"
   ).length;
 
   const handleCommit = async () => {
-    const chosen: AiExtractedTodo[] = candidates
-      .filter((c) => c.selected && c.title.trim())
-      .map(({ selected: _s, ...rest }) => rest);
+    const chosenDaily: AiExtractedTodo[] = selectedCandidates
+      .filter((c) => c.destination === "daily")
+      .map(({ selected: _s, destination: _d, target_date: _td, ...rest }) => rest);
+
+    const chosenLongTerm: CommitExtractedLongTermInput[] = selectedCandidates
+      .filter((c) => c.destination === "long_term")
+      .map((c) => ({
+        title: c.title.trim(),
+        note: c.note.trim(),
+        priority: c.priority,
+        tags: c.tags,
+        target_date: c.target_date.trim() || null,
+      }));
 
     setSaving(true);
     try {
-      await api.commitExtractedTodos({
+      const result = await api.commitExtractedTodos({
         date: targetDate,
         image_preview: imageDataUrl,
         recognized_text: recognizedText,
         brief_summary: briefSummary,
-        todos: chosen,
+        todos: chosenDaily,
+        long_term_todos: chosenLongTerm,
       });
-      await onCommitted(targetDate, chosen.length);
+      await onCommitted(targetDate, result);
       onClose();
     } catch (err) {
       setError(String(err));
@@ -138,14 +180,43 @@ export const ScreenshotReviewModal: React.FC<ScreenshotReviewModalProps> = ({
                 AI 截图识别与待办整理
               </h2>
               <p className="text-[11px] text-slate-500">
-                核对 AI 识别的原文与整理出的 TODO 事项，勾选后一键加入清单
+                核对 AI 识别的原文与待办项，可逐条选择加入每日清单或长期任务
               </p>
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="flex items-center bg-slate-200/70 rounded-lg p-0.5 text-[11px]">
+              <button
+                type="button"
+                onClick={() => applyBatchDestination("daily")}
+                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md font-medium transition ${
+                  defaultDestination === "daily"
+                    ? "bg-white text-indigo-700 shadow-sm"
+                    : "text-slate-600 hover:text-slate-900"
+                }`}
+                title="将全部候选项设为添加到每日清单"
+              >
+                <CalendarDays className="w-3 h-3" />
+                每日清单
+              </button>
+              <button
+                type="button"
+                onClick={() => applyBatchDestination("long_term")}
+                className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md font-medium transition ${
+                  defaultDestination === "long_term"
+                    ? "bg-white text-teal-700 shadow-sm"
+                    : "text-slate-600 hover:text-slate-900"
+                }`}
+                title="将全部候选项设为添加到长期任务"
+              >
+                <Target className="w-3 h-3" />
+                长期任务
+              </button>
+            </div>
+
             <label className="text-xs text-slate-600 flex items-center gap-1.5">
-              添加至日期：
+              每日日期：
               <input
                 type="date"
                 value={targetDate}
@@ -275,113 +346,190 @@ export const ScreenshotReviewModal: React.FC<ScreenshotReviewModalProps> = ({
               </div>
             ) : (
               <div className="space-y-2.5">
-                {candidates.map((item, idx) => (
-                  <div
-                    key={idx}
-                    className={`rounded-xl border p-3 space-y-2 transition ${
-                      item.selected
-                        ? "border-violet-200 bg-violet-50/20"
-                        : "border-slate-200 bg-slate-50 opacity-60"
-                    }`}
-                  >
-                    <div className="flex items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() =>
-                          updateCandidate(idx, { selected: !item.selected })
-                        }
-                        className={`w-5 h-5 rounded-md border flex items-center justify-center shrink-0 ${
-                          item.selected
-                            ? "bg-violet-600 border-violet-600 text-white"
-                            : "bg-white border-slate-300"
-                        }`}
-                      >
-                        {item.selected && <Check className="w-3.5 h-3.5" />}
-                      </button>
+                {candidates.map((item, idx) => {
+                  const isLongTerm = item.destination === "long_term";
+                  return (
+                    <div
+                      key={idx}
+                      className={`rounded-xl border p-3 space-y-2 transition ${
+                        !item.selected
+                          ? "border-slate-200 bg-slate-50 opacity-60"
+                          : isLongTerm
+                          ? "border-teal-200 bg-teal-50/20"
+                          : "border-violet-200 bg-violet-50/20"
+                      }`}
+                    >
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            updateCandidate(idx, { selected: !item.selected })
+                          }
+                          className={`w-5 h-5 rounded-md border flex items-center justify-center shrink-0 ${
+                            item.selected
+                              ? isLongTerm
+                                ? "bg-teal-600 border-teal-600 text-white"
+                                : "bg-violet-600 border-violet-600 text-white"
+                              : "bg-white border-slate-300"
+                          }`}
+                        >
+                          {item.selected && <Check className="w-3.5 h-3.5" />}
+                        </button>
+                        <input
+                          type="text"
+                          value={item.title}
+                          onChange={(e) =>
+                            updateCandidate(idx, { title: e.target.value })
+                          }
+                          placeholder="待办事项标题"
+                          className="flex-1 text-sm font-medium text-slate-900 bg-white rounded-lg border border-slate-200 px-2.5 py-1 outline-none focus:border-violet-400"
+                        />
+
+                        {/* Per-item Destination Switch */}
+                        <div className="flex items-center bg-slate-100 rounded-lg p-0.5 text-[10px] shrink-0">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              updateCandidate(idx, { destination: "daily" })
+                            }
+                            className={`inline-flex items-center gap-0.5 px-2 py-0.5 rounded font-medium transition ${
+                              !isLongTerm
+                                ? "bg-white text-indigo-700 shadow-xs"
+                                : "text-slate-500 hover:text-slate-800"
+                            }`}
+                          >
+                            <CalendarDays className="w-2.5 h-2.5" />
+                            每日
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              updateCandidate(idx, { destination: "long_term" })
+                            }
+                            className={`inline-flex items-center gap-0.5 px-2 py-0.5 rounded font-medium transition ${
+                              isLongTerm
+                                ? "bg-white text-teal-700 shadow-xs"
+                                : "text-slate-500 hover:text-slate-800"
+                            }`}
+                          >
+                            <Target className="w-2.5 h-2.5" />
+                            长期
+                          </button>
+                        </div>
+
+                        <button
+                          type="button"
+                          onClick={() => removeCandidate(idx)}
+                          className="p-1 text-slate-400 hover:text-rose-600"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+
                       <input
                         type="text"
-                        value={item.title}
+                        value={item.note}
                         onChange={(e) =>
-                          updateCandidate(idx, { title: e.target.value })
+                          updateCandidate(idx, { note: e.target.value })
                         }
-                        placeholder="待办事项标题"
-                        className="flex-1 text-sm font-medium text-slate-900 bg-white rounded-lg border border-slate-200 px-2.5 py-1 outline-none focus:border-violet-400"
+                        placeholder="补充备注（可选）"
+                        className="w-full text-xs text-slate-600 bg-white rounded-lg border border-slate-200 px-2.5 py-1.5 outline-none focus:border-violet-400"
                       />
-                      <button
-                        type="button"
-                        onClick={() => removeCandidate(idx)}
-                        className="p-1 text-slate-400 hover:text-rose-600"
-                      >
-                        <Trash2 className="w-3.5 h-3.5" />
-                      </button>
+
+                      <div className="flex flex-wrap items-center gap-2">
+                        <select
+                          value={item.priority}
+                          onChange={(e) =>
+                            updateCandidate(idx, {
+                              priority: e.target.value as Priority,
+                            })
+                          }
+                          className="text-xs rounded-lg border border-slate-200 bg-white px-2 py-1"
+                        >
+                          <option value="high">高优先</option>
+                          <option value="medium">中优先</option>
+                          <option value="low">低优先</option>
+                        </select>
+
+                        {isLongTerm ? (
+                          <label className="inline-flex items-center gap-1 text-[11px] text-slate-500">
+                            截止
+                            <input
+                              type="date"
+                              value={item.target_date}
+                              onChange={(e) =>
+                                updateCandidate(idx, {
+                                  target_date: e.target.value,
+                                })
+                              }
+                              className="text-xs rounded-lg border border-slate-200 bg-white px-2 py-0.5 text-slate-700"
+                            />
+                          </label>
+                        ) : (
+                          <input
+                            type="text"
+                            value={item.time_hint ?? ""}
+                            onChange={(e) =>
+                              updateCandidate(idx, {
+                                time_hint: e.target.value || null,
+                              })
+                            }
+                            placeholder="时间提示（如 今日17:00）"
+                            className="text-xs rounded-lg border border-slate-200 bg-white px-2 py-1 w-36"
+                          />
+                        )}
+
+                        <input
+                          type="text"
+                          value={item.tags.join(", ")}
+                          onChange={(e) =>
+                            updateCandidate(idx, {
+                              tags: e.target.value
+                                .split(/[,，\s]+/)
+                                .map((s) => s.trim())
+                                .filter(Boolean),
+                            })
+                          }
+                          placeholder="标签（逗号分隔）"
+                          className="text-xs rounded-lg border border-slate-200 bg-white px-2 py-1 flex-1"
+                        />
+                      </div>
                     </div>
-
-                    <input
-                      type="text"
-                      value={item.note}
-                      onChange={(e) =>
-                        updateCandidate(idx, { note: e.target.value })
-                      }
-                      placeholder="补充备注（可选）"
-                      className="w-full text-xs text-slate-600 bg-white rounded-lg border border-slate-200 px-2.5 py-1.5 outline-none focus:border-violet-400"
-                    />
-
-                    <div className="flex flex-wrap items-center gap-2">
-                      <select
-                        value={item.priority}
-                        onChange={(e) =>
-                          updateCandidate(idx, {
-                            priority: e.target.value as Priority,
-                          })
-                        }
-                        className="text-xs rounded-lg border border-slate-200 bg-white px-2 py-1"
-                      >
-                        <option value="high">高优先</option>
-                        <option value="medium">中优先</option>
-                        <option value="low">低优先</option>
-                      </select>
-
-                      <input
-                        type="text"
-                        value={item.time_hint ?? ""}
-                        onChange={(e) =>
-                          updateCandidate(idx, {
-                            time_hint: e.target.value || null,
-                          })
-                        }
-                        placeholder="时间提示（如 今日17:00）"
-                        className="text-xs rounded-lg border border-slate-200 bg-white px-2 py-1 w-36"
-                      />
-
-                      <input
-                        type="text"
-                        value={item.tags.join(", ")}
-                        onChange={(e) =>
-                          updateCandidate(idx, {
-                            tags: e.target.value
-                              .split(/[,，\s]+/)
-                              .map((s) => s.trim())
-                              .filter(Boolean),
-                          })
-                        }
-                        placeholder="标签（逗号分隔）"
-                        className="text-xs rounded-lg border border-slate-200 bg-white px-2 py-1 flex-1"
-                      />
-                    </div>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </div>
         </div>
 
         {/* Footer */}
-        <div className="px-5 py-3.5 border-t border-slate-100 bg-slate-50/70 flex items-center justify-between">
+        <div className="px-5 py-3.5 border-t border-slate-100 bg-slate-50/70 flex items-center justify-between gap-3">
           <span className="text-xs text-slate-500">
-            已勾选 <strong className="text-slate-900">{selectedCount}</strong>{" "}
-            条待办，将添加至 <strong>{targetDate}</strong> 清单
+            已勾选 <strong className="text-slate-900">{selectedCount}</strong> 项
+            {selectedCount > 0 && (
+              <>
+                ：
+                {dailySelectedCount > 0 && (
+                  <span>
+                    <strong className="text-indigo-700">
+                      {dailySelectedCount}
+                    </strong>{" "}
+                    条加入 <strong>{targetDate}</strong> 每日清单
+                  </span>
+                )}
+                {dailySelectedCount > 0 && longTermSelectedCount > 0 && " · "}
+                {longTermSelectedCount > 0 && (
+                  <span>
+                    <strong className="text-teal-700">
+                      {longTermSelectedCount}
+                    </strong>{" "}
+                    条加入 <strong>长期任务</strong>
+                  </span>
+                )}
+              </>
+            )}
           </span>
-          <div className="flex items-center gap-2">
+          <div className="flex items-center gap-2 shrink-0">
             <button
               onClick={onClose}
               className="px-4 py-2 rounded-lg text-xs font-medium text-slate-600 hover:bg-slate-200/60"
@@ -391,14 +539,22 @@ export const ScreenshotReviewModal: React.FC<ScreenshotReviewModalProps> = ({
             <button
               onClick={handleCommit}
               disabled={analyzing || saving || selectedCount === 0}
-              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-semibold bg-violet-600 hover:bg-violet-700 disabled:opacity-50 text-white shadow-sm transition"
+              className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-lg text-xs font-semibold disabled:opacity-50 text-white shadow-sm transition ${
+                dailySelectedCount === 0 && longTermSelectedCount > 0
+                  ? "bg-teal-600 hover:bg-teal-700"
+                  : "bg-violet-600 hover:bg-violet-700"
+              }`}
             >
               {saving ? (
                 <Loader2 className="w-3.5 h-3.5 animate-spin" />
               ) : (
                 <Check className="w-3.5 h-3.5" />
               )}
-              确认添加到 {targetDate} TODO
+              {dailySelectedCount > 0 && longTermSelectedCount > 0
+                ? `确认添加（${dailySelectedCount} 每日 · ${longTermSelectedCount} 长期）`
+                : longTermSelectedCount > 0
+                ? `确认添加到长期任务 (${longTermSelectedCount})`
+                : `确认添加到 ${targetDate} 清单`}
             </button>
           </div>
         </div>

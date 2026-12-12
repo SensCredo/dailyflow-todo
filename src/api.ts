@@ -5,10 +5,13 @@ import type {
   AppSettings,
   CaptureHistoryItem,
   CaptureSessionPayload,
+  CommitExtractedLongTermInput,
+  CommitExtractedResult,
   ConnectionTestResult,
   DailyPage,
   DateOverview,
   FixedTodoTemplate,
+  LongTermBreakdownResult,
   LongTermStatus,
   LongTermTodo,
   Priority,
@@ -105,6 +108,13 @@ export const api = {
     long_term_id: string;
     subtask_id?: string | null;
   }) => invoke<PushLongTermResult>("push_long_term_to_daily", { input }),
+  aiBreakdownLongTermTodo: (input: {
+    title: string;
+    note?: string;
+    start_date?: string | null;
+    target_date?: string | null;
+    existing_subtasks?: string[];
+  }) => invoke<LongTermBreakdownResult>("ai_breakdown_long_term_todo", { input }),
 
   // AI & Summaries
   testAiConnection: (config: AiConfig) =>
@@ -145,7 +155,8 @@ export const api = {
     recognized_text: string;
     brief_summary: string;
     todos: AiExtractedTodo[];
-  }) => invoke<DailyPage>("commit_extracted_todos", { input }),
+    long_term_todos?: CommitExtractedLongTermInput[];
+  }) => invoke<CommitExtractedResult>("commit_extracted_todos", { input }),
   listCaptureHistory: () => invoke<CaptureHistoryItem[]>("list_capture_history"),
   deleteCaptureHistory: (id: string) =>
     invoke<CaptureHistoryItem[]>("delete_capture_history", { id }),

@@ -1,7 +1,9 @@
 use crate::models::{
-    AiConfig, AiExtractedTodo, ConnectionTestResult, DailyPage, Priority,
-    ScreenshotExtractionResult, SummaryRecord, SummaryStats, TodoSource,
+    AiConfig, AiExtractedTodo, ConnectionTestResult, DailyPage, LongTermBreakdownResult,
+    LongTermStatus, LongTermTodo, Priority, ScreenshotExtractionResult, SummaryRecord,
+    SummaryStats, TodoSource,
 };
+use chrono::NaiveDate;
 use reqwest::Client;
 use serde_json::{json, Value};
 use std::time::{Duration, Instant};
@@ -131,11 +133,228 @@ fn format_source_cn(s: &TodoSource) -> &'static str {
     }
 }
 
+fn format_long_term_status_cn(s: &LongTermStatus) -> &'static str {
+    match s {
+        LongTermStatus::NotStarted => "未开始",
+        LongTermStatus::InProgress => "进行中",
+        LongTermStatus::Paused => "已暂停",
+        LongTermStatus::Completed => "已完成",
+    }
+}
+
+fn format_deadline_hint(ref_date: &str, target_date: Option<&str>) -> String {
+    let Some(target) = target_date.filter(|t| !t.trim().is_empty()) else {
+        return "无截止日".to_string();
+    };
+    let parsed_ref = NaiveDate::parse_from_str(ref_date, "%Y-%m-%d").ok();
+    let parsed_target = NaiveDate::parse_from_str(target, "%Y-%m-%d").ok();
+    match (parsed_ref, parsed_target) {
+        (Some(r), Some(t)) => {
+            let diff = (t - r).num_days();
+            if diff < 0 {
+                format!("截止 {}（已逾期 {} 天）", target, -diff)
+            } else if diff == 0 {
+                format!("截止 {}（当日到期）", target)
+            } else if diff <= 7 {
+                format!("截止 {}（剩余 {} 天，临近）", target, diff)
+            } else {
+                format!("截止 {}（剩余 {} 天）", target, diff)
+            }
+        }
+        _ => format!("截止 {}", target),
+    }
+}
+
+pub fn build_daily_long_term_context(
+    date: &str,
+    page: &DailyPage,
+    long_term_todos: &[LongTermTodo],
+) -> String {
+    if long_term_todos.is_empty() {
+        return String::new();
+    }
+
+    let mut progress_lines = Vec::new();
+    let mut active_lines = Vec::new();
+
+    for lt in long_term_todos {
+        let mut today_done_subs: Vec<&str> = lt
+            .subtasks
+            .iter()
+            .filter(|s| {
+                s.completed
+                    && s.completed_at
+                        .as_deref()
+                        .map(|ts| ts.starts_with(date))
+                        .unwrap_or(false)
+            })
+            .map(|s| s.title.as_str())
+            .collect();
+
+        let pushed_done = page
+            .items
+            .iter()
+            .filter(|i| {
+                i.long_term_id.as_deref() == Some(lt.id.as_str())
+                    && i.long_term_subtask_id.is_none()
+                    && i.completed
+            })
+            .count();
+
+        let completed_today = lt.status == LongTermStatus::Completed
+            && lt
+                .completed_at
+                .as_deref()
+                .map(|ts| ts.starts_with(date))
+                .unwrap_or(false);
+
+        if completed_today || !today_done_subs.is_empty() || pushed_done > 0 {
+            today_done_subs.sort();
+            today_done_subs.dedup();
+            let mut detail = Vec::new();
+            if completed_today {
+                detail.push("今日已完结".to_string());
+            }
+            if !today_done_subs.is_empty() {
+                detail.push(format!("完成步骤：{}", today_done_subs.join("；")));
+            }
+            if pushed_done > 0 {
+                detail.push("完成当日推进安排".to_string());
+            }
+            progress_lines.push(format!(
+                "- {}（总进度 {}%，{}）：{}",
+                lt.title,
+                lt.progress,
+                format_deadline_hint(date, lt.target_date.as_deref()),
+                detail.join("；")
+            ));
+        }
+
+        if lt.status == LongTermStatus::InProgress || lt.status == LongTermStatus::NotStarted {
+            let sub_info = if lt.subtasks.is_empty() {
+                format!("进度 {}%", lt.progress)
+            } else {
+                let done = lt.subtasks.iter().filter(|s| s.completed).count();
+                format!("进度 {}% ({}/{}步骤)", lt.progress, done, lt.subtasks.len())
+            };
+            active_lines.push(format!(
+                "- [{}][优先级:{}] {} — {}，{}",
+                format_long_term_status_cn(&lt.status),
+                format_priority_cn(&lt.priority),
+                lt.title,
+                sub_info,
+                format_deadline_hint(date, lt.target_date.as_deref())
+            ));
+        }
+    }
+
+    if progress_lines.is_empty() && active_lines.is_empty() {
+        return String::new();
+    }
+
+    let mut sections = Vec::new();
+    if !progress_lines.is_empty() {
+        sections.push(format!("今日长期任务推进：\n{}", progress_lines.join("\n")));
+    }
+    if !active_lines.is_empty() {
+        let top_active: Vec<String> = active_lines.into_iter().take(6).collect();
+        sections.push(format!("当前活跃长期任务：\n{}", top_active.join("\n")));
+    }
+
+    format!("\n\n【长期任务进展与提醒】\n{}", sections.join("\n\n"))
+}
+
+pub fn build_weekly_long_term_context(
+    dates: &[String],
+    long_term_todos: &[LongTermTodo],
+) -> String {
+    if long_term_todos.is_empty() {
+        return String::new();
+    }
+
+    let ref_date = dates.last().map(|s| s.as_str()).unwrap_or("");
+    let first_date = dates.first().map(|s| s.as_str()).unwrap_or("");
+    let is_in_week = |ts: Option<&str>| -> bool {
+        let Some(s) = ts else { return false };
+        let day = s.get(0..10).unwrap_or("");
+        !day.is_empty() && day >= first_date && day <= ref_date
+    };
+
+    let mut lines = Vec::new();
+    for lt in long_term_todos {
+        let week_done_subs: Vec<&str> = lt
+            .subtasks
+            .iter()
+            .filter(|s| s.completed && is_in_week(s.completed_at.as_deref()))
+            .map(|s| s.title.as_str())
+            .collect();
+        let completed_this_week =
+            lt.status == LongTermStatus::Completed && is_in_week(lt.completed_at.as_deref());
+
+        let is_relevant = lt.status != LongTermStatus::Completed
+            || completed_this_week
+            || !week_done_subs.is_empty();
+        if !is_relevant {
+            continue;
+        }
+
+        let sub_summary = if lt.subtasks.is_empty() {
+            format!("进度 {}%", lt.progress)
+        } else {
+            let done = lt.subtasks.iter().filter(|s| s.completed).count();
+            format!("进度 {}% ({}/{}步骤)", lt.progress, done, lt.subtasks.len())
+        };
+
+        let week_note = if completed_this_week {
+            "本周已完成".to_string()
+        } else if !week_done_subs.is_empty() {
+            format!(
+                "本周推进 {} 个步骤（{}）",
+                week_done_subs.len(),
+                week_done_subs.join("；")
+            )
+        } else if lt.status == LongTermStatus::InProgress {
+            "本周暂无子步骤打卡推进".to_string()
+        } else {
+            String::new()
+        };
+
+        let deadline = if lt.status == LongTermStatus::Completed {
+            lt.target_date
+                .as_deref()
+                .map(|d| format!("原目标 {d}"))
+                .unwrap_or_else(|| "无截止日".to_string())
+        } else {
+            format_deadline_hint(ref_date, lt.target_date.as_deref())
+        };
+
+        let mut parts = vec![sub_summary, deadline];
+        if !week_note.is_empty() {
+            parts.push(week_note);
+        }
+
+        lines.push(format!(
+            "- [{}][优先级:{}] {} — {}",
+            format_long_term_status_cn(&lt.status),
+            format_priority_cn(&lt.priority),
+            lt.title,
+            parts.join(" | ")
+        ));
+    }
+
+    if lines.is_empty() {
+        return String::new();
+    }
+
+    format!("\n\n【长期任务推进快照】\n{}", lines.join("\n"))
+}
+
 pub async fn generate_daily_summary(
     config: &AiConfig,
     date: &str,
     page: &DailyPage,
     stats: &SummaryStats,
+    long_term_todos: &[LongTermTodo],
 ) -> Result<String, String> {
     if !config.is_configured() {
         return Err("请先在设置页配置 AI 访问链接、API Key 和模型名称。".to_string());
@@ -194,7 +413,14 @@ pub async fn generate_daily_summary(
         format!("\n用户个性化要求：{}", config.summary_prompt_extra.trim())
     };
 
-    let system_prompt = "你是一位专业、克制且富有洞察力的个人效率复盘教练。请根据用户当日的 TODO 执行记录，用清晰简洁的中文 Markdown 输出每日总结。不要编造不存在的任务。";
+    let long_term_block = build_daily_long_term_context(date, page, long_term_todos);
+    let long_term_hint = if long_term_block.is_empty() {
+        ""
+    } else {
+        "（若有长期任务推进或临期截止项，请在亮点与明日建议中顺带体现）"
+    };
+
+    let system_prompt = "你是一位专业、克制且富有洞察力的个人效率复盘教练。请根据用户当日的 TODO 执行记录与长期任务进展，用清晰简洁的中文 Markdown 输出每日总结。不要编造不存在的任务。";
     let user_prompt = format!(
         "请为 {date} 生成一份每日工作/生活复盘总结。\n\n\
          【数据概览】\n\
@@ -205,10 +431,10 @@ pub async fn generate_daily_summary(
          - 高优先级完成：{}/{}\n\
          - 截图 AI 提取任务数：{}\n\n\
          【已完成事项】\n{completed_block}\n\n\
-         【未完成事项】\n{pending_block}\n\n\
-         请按以下 Markdown 结构输出：\n\
+         【未完成事项】\n{pending_block}{long_term_block}\n\n\
+         请按以下 Markdown 结构输出{long_term_hint}：\n\
          ### 今日概览\n（2-3 句话客观评价今日执行节奏与核心产出）\n\n\
-         ### 核心完成亮点\n（提炼最重要的产出与固定习惯打卡表现）\n\n\
+         ### 核心完成亮点\n（提炼最重要的产出、固定习惯打卡与长期任务推进）\n\n\
          ### 未完成项与原因分析\n（梳理遗留任务，给出是否顺延到明日或拆解的建议）\n\n\
          ### 明日行动建议\n（给出 2-3 条具体、可执行的明日建议）{extra_instruction}",
         stats.total,
@@ -241,6 +467,7 @@ pub async fn generate_weekly_summary(
     pages: Vec<DailyPage>,
     existing_daily_summaries: Vec<SummaryRecord>,
     stats: &SummaryStats,
+    long_term_todos: &[LongTermTodo],
 ) -> Result<String, String> {
     if !config.is_configured() {
         return Err("请先在设置页配置 AI 访问链接、API Key 和模型名称。".to_string());
@@ -306,7 +533,14 @@ pub async fn generate_weekly_summary(
         format!("\n用户个性化要求：{}", config.summary_prompt_extra.trim())
     };
 
-    let system_prompt = "你是一位资深的个人效率与目标管理顾问。请基于用户一整周的每日 TODO 数据，生成结构清晰、有洞察力的中文 Markdown 周总结。忠实于数据，不要凭空编造。";
+    let long_term_block = build_weekly_long_term_context(dates, long_term_todos);
+    let long_term_section = if long_term_block.is_empty() {
+        ""
+    } else {
+        "\n\n         ### 长期任务推进与风险提示\n（评估各长期任务的本周推进度，点出停滞、临近截止或逾期的风险，并建议下周优先拆解/推进的步骤）"
+    };
+
+    let system_prompt = "你是一位资深的个人效率与目标管理顾问。请基于用户一整周的每日 TODO 数据与长期任务进展，生成结构清晰、有洞察力的中文 Markdown 周总结。忠实于数据，不要凭空编造。";
     let user_prompt = format!(
         "请为 {week_key}（{range_str}）生成周度复盘总结。\n\n\
          【本周统计】\n\
@@ -316,12 +550,12 @@ pub async fn generate_weekly_summary(
          - 每日固定习惯完成：{}/{}\n\
          - 高优先级完成：{}/{}\n\
          - 通过截图 AI 提取新增任务：{}\n\n\
-         【逐日任务明细】\n{daily_records_block}{daily_summary_notes}\n\n\
+         【逐日任务明细】\n{daily_records_block}{daily_summary_notes}{long_term_block}\n\n\
          请按以下 Markdown 结构输出：\n\
          ### 本周总览与执行节奏\n（概括本周整体推进情况与高效/低谷日分布）\n\n\
          ### 本周关键成果\n（按主题归纳本周完成的最有价值事项）\n\n\
          ### 每日固定习惯打卡分析\n（评价固定 TODO 的坚持度与可优化点）\n\n\
-         ### 积压事项与改进方向\n（识别反复推迟或未完成的任务，分析瓶颈）\n\n\
+         ### 积压事项与改进方向\n（识别反复推迟或未完成的任务，分析瓶颈）{long_term_section}\n\n\
          ### 下周重点建议\n（提出 3 条聚焦、可落地的下周行动计划）{extra_instruction}",
         stats.total,
         stats.completed,
@@ -413,6 +647,162 @@ pub async fn extract_todos_from_image(
 
     let raw = send_chat_request(base_url, api_key, payload).await?;
     parse_extraction_json(&raw)
+}
+
+pub async fn breakdown_long_term_todo(
+    config: &AiConfig,
+    title: &str,
+    note: &str,
+    start_date: Option<&str>,
+    target_date: Option<&str>,
+    existing_subtasks: &[String],
+) -> Result<LongTermBreakdownResult, String> {
+    if !config.is_configured() {
+        return Err("请先在设置页配置 AI 访问链接、API Key 和模型名称。".to_string());
+    }
+    let clean_title = title.trim();
+    if clean_title.is_empty() {
+        return Err("请先填写长期任务标题后再使用 AI 拆解".to_string());
+    }
+
+    let time_context = match (
+        start_date.filter(|s| !s.trim().is_empty()),
+        target_date.filter(|s| !s.trim().is_empty()),
+    ) {
+        (Some(s), Some(t)) => format!("计划时间：{s} 至 {t}"),
+        (None, Some(t)) => format!("目标截止日期：{t}"),
+        (Some(s), None) => format!("开始日期：{s}（暂未设固定截止日）"),
+        (None, None) => "时间跨度：未指定固定日期".to_string(),
+    };
+
+    let note_context = if note.trim().is_empty() {
+        "背景与验收标准：（未填写）".to_string()
+    } else {
+        format!("背景与验收标准：{}", note.trim())
+    };
+
+    let existing_context = if existing_subtasks.is_empty() {
+        String::new()
+    } else {
+        let joined = existing_subtasks
+            .iter()
+            .map(|s| format!("- {}", s.trim()))
+            .collect::<Vec<_>>()
+            .join("\n");
+        format!("\n已有子步骤（请勿重复，仅补充缺失或后续阶段步骤）：\n{joined}")
+    };
+
+    let system_prompt = r#"你是一位擅长项目拆解与目标落地的个人效率教练。
+请将用户的长期任务拆解为 4-8 个清晰、可执行、按先后顺序推进的阶段子步骤（里程碑）。
+要求：
+1. 每个子步骤使用动词开头、具体可验收、字数控制在 10-32 字以内。
+2. 步骤粒度适合在 1-3 天内落地推进，避免过于宏大空泛。
+3. 给出 1-2 句简明扼要的节奏或避坑建议（brief_advice）。
+4. 严格输出合法 JSON，不要包含额外解释文字，格式如下：
+{
+  "brief_advice": "推进节奏建议...",
+  "subtasks": [
+    "第一步具体行动",
+    "第二步具体行动"
+  ]
+}"#;
+
+    let user_prompt = format!(
+        "长期任务标题：{clean_title}\n{note_context}\n{time_context}{existing_context}\n\n请按严格 JSON 格式输出拆解结果。"
+    );
+
+    let payload = json!({
+        "model": config.model.trim(),
+        "messages": [
+            { "role": "system", "content": system_prompt },
+            { "role": "user", "content": user_prompt }
+        ],
+        "temperature": 0.3
+    });
+
+    let raw = send_chat_request(&config.base_url, &config.api_key, payload).await?;
+    Ok(parse_breakdown_json(&raw, existing_subtasks))
+}
+
+fn parse_breakdown_json(raw: &str, existing_subtasks: &[String]) -> LongTermBreakdownResult {
+    let cleaned = strip_code_fences(raw);
+    if let Ok(parsed) = serde_json::from_str::<LongTermBreakdownResult>(cleaned) {
+        return sanitize_breakdown(parsed, existing_subtasks);
+    }
+
+    if let (Some(start), Some(end)) = (cleaned.find('{'), cleaned.rfind('}')) {
+        if start < end {
+            let slice = &cleaned[start..=end];
+            if let Ok(parsed) = serde_json::from_str::<LongTermBreakdownResult>(slice) {
+                return sanitize_breakdown(parsed, existing_subtasks);
+            }
+        }
+    }
+
+    // Graceful fallback: parse bulleted or numbered lines from plain text response
+    let fallback_steps: Vec<String> = raw
+        .lines()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty())
+        .filter_map(|line| {
+            let stripped = line
+                .trim_start_matches(|c: char| {
+                    c.is_ascii_digit() || matches!(c, '.' | '、' | ')' | '-' | '*' | '•' | ' ')
+                })
+                .trim();
+            if stripped.len() >= 2 && !stripped.starts_with('{') && !stripped.starts_with('}') {
+                Some(stripped.to_string())
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    sanitize_breakdown(
+        LongTermBreakdownResult {
+            brief_advice: String::new(),
+            subtasks: fallback_steps,
+        },
+        existing_subtasks,
+    )
+}
+
+fn sanitize_breakdown(
+    mut res: LongTermBreakdownResult,
+    existing_subtasks: &[String],
+) -> LongTermBreakdownResult {
+    res.brief_advice = res.brief_advice.trim().to_string();
+    let existing_lower: Vec<String> = existing_subtasks
+        .iter()
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    let mut deduped = Vec::new();
+    let mut seen_lower = Vec::new();
+
+    for step in res.subtasks {
+        let cleaned = step
+            .trim()
+            .trim_start_matches(|c: char| matches!(c, '-' | '*' | '•' | ' '))
+            .trim()
+            .to_string();
+        if cleaned.is_empty() {
+            continue;
+        }
+        let lower = cleaned.to_lowercase();
+        if existing_lower.contains(&lower) || seen_lower.contains(&lower) {
+            continue;
+        }
+        seen_lower.push(lower);
+        deduped.push(cleaned);
+        if deduped.len() >= 12 {
+            break;
+        }
+    }
+
+    res.subtasks = deduped;
+    res
 }
 
 fn parse_extraction_json(raw: &str) -> Result<ScreenshotExtractionResult, String> {
@@ -514,5 +904,82 @@ mod tests {
             build_chat_endpoint("https://api.openai.com/v1/chat/completions").unwrap(),
             "https://api.openai.com/v1/chat/completions"
         );
+    }
+
+    #[test]
+    fn parses_fenced_breakdown_json_and_deduplicates_existing() {
+        let raw = r#"```json
+{
+  "brief_advice": "建议每周推进 2 个节点，留出联调缓冲。",
+  "subtasks": [
+    "梳理现有模块依赖",
+    "设计新数据表结构",
+    "完成核心接口迁移",
+    "设计新数据表结构"
+  ]
+}
+```"#;
+        let existing = vec!["梳理现有模块依赖".to_string()];
+        let parsed = parse_breakdown_json(raw, &existing);
+        assert!(parsed.brief_advice.contains("每周推进"));
+        assert_eq!(
+            parsed.subtasks,
+            vec!["设计新数据表结构", "完成核心接口迁移"]
+        );
+    }
+
+    #[test]
+    fn builds_weekly_long_term_summary_context() {
+        use crate::models::LongTermSubtask;
+
+        let dates: Vec<String> = vec![
+            "2026-12-07",
+            "2026-12-08",
+            "2026-12-09",
+            "2026-12-10",
+            "2026-12-11",
+            "2026-12-12",
+            "2026-12-13",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+
+        let lt = LongTermTodo {
+            id: "lt-1".to_string(),
+            title: "完成个人知识库搭建".to_string(),
+            note: String::new(),
+            status: LongTermStatus::InProgress,
+            priority: Priority::High,
+            tags: vec!["效率".to_string()],
+            start_date: Some("2026-12-01".to_string()),
+            target_date: Some("2026-12-15".to_string()),
+            progress: 50,
+            subtasks: vec![
+                LongTermSubtask {
+                    id: "s1".to_string(),
+                    title: "确定目录规范".to_string(),
+                    completed: true,
+                    created_at: "2026-12-01T10:00:00+08:00".to_string(),
+                    completed_at: Some("2026-12-09T18:00:00+08:00".to_string()),
+                },
+                LongTermSubtask {
+                    id: "s2".to_string(),
+                    title: "导入历史笔记".to_string(),
+                    completed: false,
+                    created_at: "2026-12-01T10:00:00+08:00".to_string(),
+                    completed_at: None,
+                },
+            ],
+            order: 0,
+            created_at: "2026-12-01T10:00:00+08:00".to_string(),
+            updated_at: "2026-12-09T18:00:00+08:00".to_string(),
+            completed_at: None,
+        };
+
+        let ctx = build_weekly_long_term_context(&dates, &[lt]);
+        assert!(ctx.contains("完成个人知识库搭建"));
+        assert!(ctx.contains("本周推进 1 个步骤（确定目录规范）"));
+        assert!(ctx.contains("剩余 2 天，临近"));
     }
 }

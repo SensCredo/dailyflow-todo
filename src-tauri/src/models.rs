@@ -169,6 +169,14 @@ pub struct LongTermTodo {
     pub completed_at: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LongTermBreakdownResult {
+    #[serde(default)]
+    pub brief_advice: String,
+    #[serde(default)]
+    pub subtasks: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct DayStat {
     pub date: String,

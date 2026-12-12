@@ -4,6 +4,7 @@ import {
   Clipboard,
   Image as ImageIcon,
   Plus,
+  Target,
   Trash2,
   Upload,
 } from "lucide-react";
@@ -15,6 +16,7 @@ interface CaptureHistoryViewProps {
   onStartCapture: () => void;
   onAnalyzeUploadedImage: (dataUrl: string) => void;
   onQuickAddTodo: (todo: AiExtractedTodo) => Promise<void>;
+  onQuickAddLongTerm: (todo: AiExtractedTodo) => Promise<void>;
   onDeleteHistory: (id: string) => Promise<void>;
 }
 
@@ -24,6 +26,7 @@ export const CaptureHistoryView: React.FC<CaptureHistoryViewProps> = ({
   onStartCapture,
   onAnalyzeUploadedImage,
   onQuickAddTodo,
+  onQuickAddLongTerm,
   onDeleteHistory,
 }) => {
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -126,7 +129,7 @@ export const CaptureHistoryView: React.FC<CaptureHistoryViewProps> = ({
                 支持全局快捷键截图、拖拽图片或 Ctrl+V 粘贴截图
               </div>
               <div className="text-xs text-slate-500 mt-0.5">
-                AI 会自动 OCR 识别文字内容，筛选出聊天记录、邮件或文档中需要完成的事项并整理为当日 TODO。
+                AI 会自动 OCR 识别文字内容，筛选出聊天记录、邮件或文档中需要完成的事项，支持投递到每日清单或长期任务。
               </div>
             </div>
           </div>
@@ -218,6 +221,13 @@ export const CaptureHistoryView: React.FC<CaptureHistoryViewProps> = ({
                                 title="再次添加到今日清单"
                               >
                                 <Plus className="w-3 h-3" />
+                              </button>
+                              <button
+                                onClick={() => onQuickAddLongTerm(todo)}
+                                className="p-0.5 rounded hover:bg-teal-200 text-teal-700"
+                                title="添加到长期任务"
+                              >
+                                <Target className="w-3 h-3" />
                               </button>
                             </div>
                           ))}

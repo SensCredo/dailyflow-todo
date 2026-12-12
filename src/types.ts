@@ -80,6 +80,26 @@ export interface PushLongTermResult {
   long_term_todos: LongTermTodo[];
 }
 
+export interface LongTermBreakdownResult {
+  brief_advice: string;
+  subtasks: string[];
+}
+
+export interface CommitExtractedLongTermInput {
+  title: string;
+  note: string;
+  priority: Priority;
+  tags: string[];
+  target_date?: string | null;
+}
+
+export interface CommitExtractedResult {
+  page: DailyPage;
+  long_term_todos: LongTermTodo[];
+  daily_added: number;
+  long_term_added: number;
+}
+
 export interface DayStat {
   date: string;
   total: number;

@@ -562,8 +562,30 @@ export const App: React.FC = () => {
       if (selectedDate === today) {
         setDailyPage(updated);
       }
+      setTodayPage(updated);
       setOverviews(await api.listDateOverviews());
       notify(`已添加到今日清单：${todo.title}`, "success");
+    } catch (err) {
+      notify(String(err), "error");
+    }
+  };
+
+  const handleQuickAddLongTermFromHistory = async (todo: AiExtractedTodo) => {
+    try {
+      const next = await api.upsertLongTermTodo({
+        id: null,
+        title: todo.title,
+        note: todo.note,
+        status: "in_progress",
+        priority: todo.priority,
+        tags: todo.tags,
+        start_date: getTodayStr(),
+        target_date: null,
+        progress: 0,
+        subtasks: [],
+      });
+      setLongTermTodos(next);
+      notify(`已添加到长期任务：${todo.title}`, "success");
     } catch (err) {
       notify(String(err), "error");
     }
@@ -755,8 +777,11 @@ export const App: React.FC = () => {
             todayLinkedItems={(todayPage?.items ?? []).filter(
               (i) => i.source === "long_term"
             )}
+            aiConfigured={aiConfigured}
             highlightId={highlightLongTermId}
             onClearHighlight={() => setHighlightLongTermId(null)}
+            onGoToSettings={() => setNav("settings")}
+            onNotify={notify}
             onUpsert={handleUpsertLongTermTodo}
             onDelete={handleDeleteLongTermTodo}
             onUpdateStatus={handleUpdateLongTermStatus}
@@ -811,6 +836,7 @@ export const App: React.FC = () => {
             onStartCapture={handleStartCapture}
             onAnalyzeUploadedImage={(dataUrl) => setReviewImage(dataUrl)}
             onQuickAddTodo={handleQuickAddFromHistory}
+            onQuickAddLongTerm={handleQuickAddLongTermFromHistory}
             onDeleteHistory={async (id) => {
               const next = await api.deleteCaptureHistory(id);
               setCaptureHistory(next);
@@ -836,12 +862,41 @@ export const App: React.FC = () => {
           aiConfigured={aiConfigured}
           onClose={() => setReviewImage(null)}
           onGoToSettings={() => setNav("settings")}
-          onCommitted={async (date, addedCount) => {
-            setSelectedDate(date);
-            setNav("daily");
-            await loadDailyPage(date);
-            setCaptureHistory(await api.listCaptureHistory());
-            notify(`已成功将 ${addedCount} 条待办添加到 ${date} 清单`, "success");
+          onCommitted={async (date, result) => {
+            setLongTermTodos(result.long_term_todos);
+            if (date === getTodayStr()) {
+              setTodayPage(result.page);
+            }
+            if (result.daily_added > 0) {
+              setSelectedDate(date);
+              setDailyPage(result.page);
+              setNav("daily");
+            } else if (result.long_term_added > 0) {
+              setNav("long_term");
+            }
+            const [ovs, hist] = await Promise.all([
+              api.listDateOverviews(),
+              api.listCaptureHistory(),
+            ]);
+            setOverviews(ovs);
+            setCaptureHistory(hist);
+
+            if (result.daily_added > 0 && result.long_term_added > 0) {
+              notify(
+                `已添加 ${result.daily_added} 条待办至 ${date} 清单，${result.long_term_added} 条至长期任务`,
+                "success"
+              );
+            } else if (result.long_term_added > 0) {
+              notify(
+                `已成功将 ${result.long_term_added} 条任务添加到长期任务`,
+                "success"
+              );
+            } else {
+              notify(
+                `已成功将 ${result.daily_added} 条待办添加到 ${date} 清单`,
+                "success"
+              );
+            }
           }}
         />
       )}

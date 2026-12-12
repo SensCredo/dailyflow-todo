@@ -9,8 +9,9 @@ use crate::capture::{
 };
 use crate::models::{
     AiConfig, AiExtractedTodo, AppSettings, CaptureHistoryItem, ConnectionTestResult, DailyPage,
-    DateOverview, FixedTodoTemplate, LongTermStatus, LongTermSubtask, LongTermTodo, Priority,
-    RecurrenceRule, ScreenshotExtractionResult, SummaryRecord, SummaryStats, TodoItem, TodoSource,
+    DateOverview, FixedTodoTemplate, LongTermBreakdownResult, LongTermStatus, LongTermSubtask,
+    LongTermTodo, Priority, RecurrenceRule, ScreenshotExtractionResult, SummaryRecord,
+    SummaryStats, TodoItem, TodoSource,
 };
 use crate::storage::{
     apply_long_term_status, build_date_overviews, compute_daily_stats, compute_weekly_stats,
@@ -860,6 +861,39 @@ fn push_long_term_to_daily(
     })
 }
 
+#[derive(Debug, Deserialize)]
+struct AiBreakdownLongTermInput {
+    title: String,
+    #[serde(default)]
+    note: String,
+    #[serde(default)]
+    start_date: Option<String>,
+    #[serde(default)]
+    target_date: Option<String>,
+    #[serde(default)]
+    existing_subtasks: Vec<String>,
+}
+
+#[tauri::command]
+async fn ai_breakdown_long_term_todo(
+    state: State<'_, AppState>,
+    input: AiBreakdownLongTermInput,
+) -> Result<LongTermBreakdownResult, String> {
+    let ai_cfg = {
+        let db = state.db.lock().map_err(|e| format!("锁定数据失败: {e}"))?;
+        db.settings.ai.clone()
+    };
+    ai::breakdown_long_term_todo(
+        &ai_cfg,
+        &input.title,
+        &input.note,
+        input.start_date.as_deref(),
+        input.target_date.as_deref(),
+        &input.existing_subtasks,
+    )
+    .await
+}
+
 // ==================== AI & Summary Commands ====================
 
 #[tauri::command]
@@ -947,15 +981,18 @@ async fn run_daily_summary_internal(
     auto_generated: bool,
 ) -> Result<SummaryRecord, String> {
     let state = app.state::<AppState>();
-    let (ai_cfg, page, stats) = {
+    let (ai_cfg, page, stats, long_term_todos) = {
         let mut db = state.db.lock().map_err(|e| format!("锁定数据失败: {e}"))?;
         let page = ensure_daily_page_inner(&mut db, &date, false);
         let stats = compute_daily_stats(&page);
         let ai_cfg = db.settings.ai.clone();
-        (ai_cfg, page, stats)
+        let mut lt = db.long_term_todos.clone();
+        lt.sort_by_key(|t| t.order);
+        (ai_cfg, page, stats, lt)
     };
 
-    let content = ai::generate_daily_summary(&ai_cfg, &date, &page, &stats).await?;
+    let content =
+        ai::generate_daily_summary(&ai_cfg, &date, &page, &stats, &long_term_todos).await?;
 
     let record = {
         let mut db = state.db.lock().map_err(|e| format!("锁定数据失败: {e}"))?;
@@ -997,7 +1034,7 @@ async fn run_weekly_summary_internal(
     let dates = week_key_to_dates(&week_key)?;
     let state = app.state::<AppState>();
 
-    let (ai_cfg, pages, daily_summaries, stats) = {
+    let (ai_cfg, pages, daily_summaries, stats, long_term_todos) = {
         let db = state.db.lock().map_err(|e| format!("锁定数据失败: {e}"))?;
         let ai_cfg = db.settings.ai.clone();
         let pages: Vec<DailyPage> = dates
@@ -1009,12 +1046,21 @@ async fn run_weekly_summary_internal(
             .filter_map(|d| db.summaries.get(&format!("daily:{d}")).cloned())
             .collect();
         let stats = compute_weekly_stats(&db, &dates);
-        (ai_cfg, pages, daily_summaries, stats)
+        let mut lt = db.long_term_todos.clone();
+        lt.sort_by_key(|t| t.order);
+        (ai_cfg, pages, daily_summaries, stats, lt)
     };
 
-    let content =
-        ai::generate_weekly_summary(&ai_cfg, &week_key, &dates, pages, daily_summaries, &stats)
-            .await?;
+    let content = ai::generate_weekly_summary(
+        &ai_cfg,
+        &week_key,
+        &dates,
+        pages,
+        daily_summaries,
+        &stats,
+        &long_term_todos,
+    )
+    .await?;
 
     let record = {
         let mut db = state.db.lock().map_err(|e| format!("锁定数据失败: {e}"))?;
@@ -1244,23 +1290,50 @@ async fn analyze_image_for_todos(
 }
 
 #[derive(Debug, Deserialize)]
+struct CommitExtractedLongTermInput {
+    title: String,
+    #[serde(default)]
+    note: String,
+    #[serde(default)]
+    priority: Priority,
+    #[serde(default)]
+    tags: Vec<String>,
+    #[serde(default)]
+    target_date: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
 struct CommitExtractedTodosInput {
     date: String,
     image_preview: String,
     recognized_text: String,
     #[serde(default)]
     brief_summary: String,
+    #[serde(default)]
     todos: Vec<AiExtractedTodo>,
+    #[serde(default)]
+    long_term_todos: Vec<CommitExtractedLongTermInput>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+struct CommitExtractedResult {
+    page: DailyPage,
+    long_term_todos: Vec<LongTermTodo>,
+    daily_added: usize,
+    long_term_added: usize,
 }
 
 #[tauri::command]
 fn commit_extracted_todos(
     state: State<'_, AppState>,
     input: CommitExtractedTodosInput,
-) -> Result<DailyPage, String> {
+) -> Result<CommitExtractedResult, String> {
     let mut db = state.db.lock().map_err(|e| format!("锁定数据失败: {e}"))?;
+    let now = now_iso();
+    let today = today_str();
     ensure_daily_page_inner(&mut db, &input.date, false);
-    let mut added_count = 0usize;
+
+    let mut daily_added = 0usize;
     if let Some(page) = db.daily_pages.get_mut(&input.date) {
         for t in &input.todos {
             if t.title.trim().is_empty() {
@@ -1278,12 +1351,69 @@ fn commit_extracted_todos(
                 long_term_id: None,
                 long_term_subtask_id: None,
                 time_hint: t.time_hint.clone(),
-                created_at: now_iso(),
+                created_at: now.clone(),
                 completed_at: None,
             });
-            added_count += 1;
+            daily_added += 1;
         }
-        page.updated_at = now_iso();
+        if daily_added > 0 {
+            page.updated_at = now.clone();
+        }
+    }
+
+    let mut long_term_added = 0usize;
+    let mut next_order = db
+        .long_term_todos
+        .iter()
+        .map(|t| t.order)
+        .max()
+        .unwrap_or(-1)
+        + 1;
+    let mut history_todos: Vec<AiExtractedTodo> = input.todos;
+
+    for lt in input.long_term_todos {
+        let title = lt.title.trim().to_string();
+        if title.is_empty() {
+            continue;
+        }
+        let clean_tags: Vec<String> = lt
+            .tags
+            .into_iter()
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .collect();
+        let clean_target = lt
+            .target_date
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let note = lt.note.trim().to_string();
+
+        history_todos.push(AiExtractedTodo {
+            title: title.clone(),
+            note: note.clone(),
+            priority: lt.priority.clone(),
+            tags: clean_tags.clone(),
+            time_hint: clean_target.clone(),
+        });
+
+        db.long_term_todos.push(LongTermTodo {
+            id: Uuid::new_v4().to_string(),
+            title,
+            note,
+            status: LongTermStatus::InProgress,
+            priority: lt.priority,
+            tags: clean_tags,
+            start_date: Some(today.clone()),
+            target_date: clean_target,
+            progress: 0,
+            subtasks: Vec::new(),
+            order: next_order,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+            completed_at: None,
+        });
+        next_order += 1;
+        long_term_added += 1;
     }
 
     db.capture_history.insert(
@@ -1294,16 +1424,23 @@ fn commit_extracted_todos(
             image_preview: input.image_preview,
             recognized_text: input.recognized_text,
             brief_summary: input.brief_summary,
-            extracted_todos: input.todos,
-            added_count,
-            created_at: now_iso(),
+            extracted_todos: history_todos,
+            added_count: daily_added + long_term_added,
+            created_at: now,
         },
     );
     db.capture_history.truncate(30);
 
+    db.long_term_todos.sort_by_key(|t| t.order);
     let page = db.daily_pages.get(&input.date).cloned().unwrap();
+    let long_term_todos = db.long_term_todos.clone();
     state.save_db_locked(&db)?;
-    Ok(page)
+    Ok(CommitExtractedResult {
+        page,
+        long_term_todos,
+        daily_added,
+        long_term_added,
+    })
 }
 
 #[tauri::command]
@@ -1569,6 +1706,7 @@ pub fn run() {
             delete_long_term_subtask,
             reorder_long_term_todos,
             push_long_term_to_daily,
+            ai_breakdown_long_term_todo,
             test_ai_connection,
             list_summaries,
             get_period_stats,

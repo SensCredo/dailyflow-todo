@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
+  AlertCircle,
   ArrowDown,
   ArrowUp,
   Calendar,
@@ -11,15 +12,18 @@ import {
   Clock,
   Edit3,
   ListChecks,
+  Loader2,
   Pause,
   Play,
   Plus,
   RotateCcw,
   Search,
+  Sparkles,
   Target,
   Trash2,
   X,
 } from "lucide-react";
+import { api } from "../api";
 import type {
   LongTermStatus,
   LongTermTodo,
@@ -31,8 +35,11 @@ import { formatDeadlineMeta, getTodayStr } from "../utils/date";
 interface LongTermViewProps {
   todos: LongTermTodo[];
   todayLinkedItems: TodoItem[];
+  aiConfigured: boolean;
   highlightId?: string | null;
   onClearHighlight?: () => void;
+  onGoToSettings: () => void;
+  onNotify: (msg: string, type?: "success" | "error" | "info") => void;
   onUpsert: (input: {
     id?: string | null;
     title: string;
@@ -129,8 +136,11 @@ const DEADLINE_BADGE_CLASS: Record<
 export const LongTermView: React.FC<LongTermViewProps> = ({
   todos,
   todayLinkedItems,
+  aiConfigured,
   highlightId,
   onClearHighlight,
+  onGoToSettings,
+  onNotify,
   onUpsert,
   onDelete,
   onUpdateStatus,
@@ -169,6 +179,12 @@ export const LongTermView: React.FC<LongTermViewProps> = ({
   const [manualProgress, setManualProgress] = useState(0);
   const [modalSubtasks, setModalSubtasks] = useState<DraftSubtask[]>([]);
   const [newModalSubtask, setNewModalSubtask] = useState("");
+  const [aiBreakingDown, setAiBreakingDown] = useState(false);
+  const [aiAdvice, setAiAdvice] = useState("");
+  const [aiSuggestions, setAiSuggestions] = useState<
+    Array<{ title: string; selected: boolean }>
+  >([]);
+  const [aiBreakdownError, setAiBreakdownError] = useState<string | null>(null);
 
   const cardRefs = useRef<Record<string, HTMLDivElement | null>>({});
 
@@ -315,6 +331,13 @@ export const LongTermView: React.FC<LongTermViewProps> = ({
     setExpandedIds((prev) => ({ ...prev, [id]: !prev[id] }));
   };
 
+  const resetAiBreakdownState = () => {
+    setAiBreakingDown(false);
+    setAiAdvice("");
+    setAiSuggestions([]);
+    setAiBreakdownError(null);
+  };
+
   const openCreate = () => {
     setEditingId(null);
     setTitle("");
@@ -329,6 +352,7 @@ export const LongTermView: React.FC<LongTermViewProps> = ({
     setManualProgress(0);
     setModalSubtasks([]);
     setNewModalSubtask("");
+    resetAiBreakdownState();
     setModalOpen(true);
   };
 
@@ -350,7 +374,97 @@ export const LongTermView: React.FC<LongTermViewProps> = ({
       }))
     );
     setNewModalSubtask("");
+    resetAiBreakdownState();
     setModalOpen(true);
+  };
+
+  const runAiBreakdown = async (override?: {
+    title: string;
+    note: string;
+    startDate: string;
+    targetDate: string;
+    existingSubtasks: string[];
+  }) => {
+    if (!aiConfigured) {
+      onNotify("请先在设置中配置 AI 模型访问链接和 API Key", "error");
+      setModalOpen(false);
+      onGoToSettings();
+      return;
+    }
+
+    const reqTitle = (override ? override.title : title).trim();
+    if (!reqTitle) {
+      onNotify("请先填写任务标题后再使用 AI 拆解步骤", "info");
+      return;
+    }
+
+    const reqNote = (override ? override.note : note).trim();
+    const reqStart = (override ? override.startDate : startDate).trim() || null;
+    const reqTarget =
+      (override ? override.targetDate : targetDate).trim() || null;
+    const reqExisting = override
+      ? override.existingSubtasks
+      : modalSubtasks.map((s) => s.title.trim()).filter(Boolean);
+
+    setAiBreakingDown(true);
+    setAiBreakdownError(null);
+    setAiAdvice("");
+    setAiSuggestions([]);
+
+    try {
+      const res = await api.aiBreakdownLongTermTodo({
+        title: reqTitle,
+        note: reqNote,
+        start_date: reqStart,
+        target_date: reqTarget,
+        existing_subtasks: reqExisting,
+      });
+      setAiAdvice(res.brief_advice || "");
+      const list = (res.subtasks || []).map((step) => ({
+        title: step,
+        selected: true,
+      }));
+      setAiSuggestions(list);
+      if (list.length === 0) {
+        setAiBreakdownError(
+          "AI 暂未生成新的子步骤，可补充更多背景说明后再试。"
+        );
+      }
+    } catch (err) {
+      setAiBreakdownError(String(err));
+    } finally {
+      setAiBreakingDown(false);
+    }
+  };
+
+  const openEditAndBreakdown = (todo: LongTermTodo) => {
+    if (!aiConfigured) {
+      onNotify("请先在设置中配置 AI 模型访问链接和 API Key", "error");
+      onGoToSettings();
+      return;
+    }
+    openEdit(todo);
+    void runAiBreakdown({
+      title: todo.title,
+      note: todo.note,
+      startDate: todo.start_date ?? "",
+      targetDate: todo.target_date ?? "",
+      existingSubtasks: todo.subtasks.map((s) => s.title),
+    });
+  };
+
+  const adoptSelectedAiSuggestions = () => {
+    const chosen = aiSuggestions
+      .filter((s) => s.selected && s.title.trim().length > 0)
+      .map((s) => ({
+        id: null,
+        title: s.title.trim(),
+        completed: false,
+      }));
+    if (chosen.length === 0) return;
+    setModalSubtasks((prev) => [...prev, ...chosen]);
+    resetAiBreakdownState();
+    onNotify(`已采纳 ${chosen.length} 条子步骤，点击保存生效`, "success");
   };
 
   const handleAddModalSubtask = () => {
@@ -946,8 +1060,20 @@ export const LongTermView: React.FC<LongTermViewProps> = ({
                     {isExpanded && (
                       <div className="border-t border-slate-100 bg-slate-50/60 px-4 py-3 pl-11 space-y-2">
                         {todo.subtasks.length === 0 ? (
-                          <div className="text-xs text-slate-400">
-                            尚未拆解子步骤，可在下方直接添加阶段里程碑（添加后将自动按步骤完成率计算进度）。
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="text-xs text-slate-400">
+                              尚未拆解子步骤，可在下方手动添加，或让 AI 自动生成阶段里程碑。
+                            </span>
+                            {todo.status !== "completed" && (
+                              <button
+                                type="button"
+                                onClick={() => openEditAndBreakdown(todo)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-medium bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200/70 transition shrink-0"
+                              >
+                                <Sparkles className="w-3 h-3" />
+                                AI 拆解步骤
+                              </button>
+                            )}
                           </div>
                         ) : (
                           <div className="space-y-1.5">
@@ -1283,16 +1409,187 @@ export const LongTermView: React.FC<LongTermViewProps> = ({
 
               {/* Subtasks Editor */}
               <div>
-                <div className="flex items-center justify-between mb-1.5">
-                  <label className="text-xs font-semibold text-slate-700">
-                    子步骤拆解（可选）
-                  </label>
-                  <span className="text-[10px] text-slate-400">
-                    {modalHasSubtasks
-                      ? "已添加子步骤，总进度将自动按完成比例计算"
-                      : "不拆解步骤时可手动拖动进度条"}
-                  </span>
+                <div className="flex items-center justify-between gap-2 mb-1.5">
+                  <div>
+                    <label className="text-xs font-semibold text-slate-700">
+                      子步骤拆解（可选）
+                    </label>
+                    <span className="ml-2 text-[10px] text-slate-400">
+                      {modalHasSubtasks
+                        ? "已添加子步骤，总进度将自动按完成比例计算"
+                        : "不拆解步骤时可手动拖动进度条"}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={aiBreakingDown || !title.trim()}
+                    onClick={() => runAiBreakdown()}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-medium bg-indigo-50 hover:bg-indigo-100 disabled:opacity-45 text-indigo-700 border border-indigo-200/80 transition shrink-0"
+                    title={
+                      !title.trim()
+                        ? "请先输入任务标题"
+                        : "调用 AI 自动拆解阶段子步骤"
+                    }
+                  >
+                    {aiBreakingDown ? (
+                      <Loader2 className="w-3 h-3 animate-spin" />
+                    ) : (
+                      <Sparkles className="w-3 h-3" />
+                    )}
+                    {aiBreakingDown ? "AI 拆解中..." : "AI 拆解步骤"}
+                  </button>
                 </div>
+
+                {/* AI Breakdown Preview Panel */}
+                {aiBreakingDown && (
+                  <div className="mb-2.5 rounded-xl border border-indigo-200 bg-indigo-50/60 px-3.5 py-3 flex items-center gap-2.5 text-xs text-indigo-700">
+                    <Loader2 className="w-4 h-4 animate-spin shrink-0" />
+                    <span>
+                      AI 正在根据任务目标与截止时间拆解可执行的阶段步骤...
+                    </span>
+                  </div>
+                )}
+
+                {!aiBreakingDown && aiBreakdownError && (
+                  <div className="mb-2.5 rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 flex items-center justify-between gap-2 text-xs text-rose-700">
+                    <span className="flex items-center gap-1.5 min-w-0">
+                      <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+                      <span className="truncate">{aiBreakdownError}</span>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => runAiBreakdown()}
+                      className="px-2 py-1 rounded-md text-[11px] font-medium bg-white border border-rose-200 hover:bg-rose-100 shrink-0"
+                    >
+                      重试
+                    </button>
+                  </div>
+                )}
+
+                {!aiBreakingDown && aiSuggestions.length > 0 && (
+                  <div className="mb-3 rounded-xl border border-indigo-200 bg-indigo-50/40 p-3 space-y-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-semibold text-indigo-800 flex items-center gap-1">
+                        <Sparkles className="w-3.5 h-3.5 text-indigo-600" />
+                        AI 拆解建议（已勾选{" "}
+                        {
+                          aiSuggestions.filter(
+                            (s) => s.selected && s.title.trim()
+                          ).length
+                        }
+                        /{aiSuggestions.length}）
+                      </span>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const allSelected = aiSuggestions.every(
+                              (s) => s.selected
+                            );
+                            setAiSuggestions((prev) =>
+                              prev.map((item) => ({
+                                ...item,
+                                selected: !allSelected,
+                              }))
+                            );
+                          }}
+                          className="text-[11px] text-indigo-600 hover:text-indigo-800 font-medium"
+                        >
+                          {aiSuggestions.every((s) => s.selected)
+                            ? "取消全选"
+                            : "全选"}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={resetAiBreakdownState}
+                          className="text-[11px] text-slate-400 hover:text-slate-600"
+                        >
+                          收起
+                        </button>
+                      </div>
+                    </div>
+
+                    {aiAdvice && (
+                      <p className="text-[11px] text-indigo-900/80 bg-white/80 rounded-lg px-2.5 py-1.5 border border-indigo-100 leading-relaxed">
+                        {aiAdvice}
+                      </p>
+                    )}
+
+                    <div className="space-y-1.5 max-h-44 overflow-y-auto pr-0.5">
+                      {aiSuggestions.map((sug, sIdx) => (
+                        <div key={sIdx} className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setAiSuggestions((prev) =>
+                                prev.map((item, idx) =>
+                                  idx === sIdx
+                                    ? { ...item, selected: !item.selected }
+                                    : item
+                                )
+                              )
+                            }
+                            className={`w-4 h-4 rounded border flex items-center justify-center shrink-0 transition ${
+                              sug.selected
+                                ? "bg-indigo-600 border-indigo-600 text-white"
+                                : "bg-white border-slate-300"
+                            }`}
+                          >
+                            {sug.selected && (
+                              <Check className="w-2.5 h-2.5 stroke-[3]" />
+                            )}
+                          </button>
+                          <input
+                            type="text"
+                            value={sug.title}
+                            onChange={(e) =>
+                              setAiSuggestions((prev) =>
+                                prev.map((item, idx) =>
+                                  idx === sIdx
+                                    ? { ...item, title: e.target.value }
+                                    : item
+                                )
+                              )
+                            }
+                            className={`flex-1 rounded-lg border px-2 py-1 text-xs outline-none ${
+                              sug.selected
+                                ? "bg-white border-indigo-200 text-slate-800 focus:border-indigo-400"
+                                : "bg-slate-50 border-slate-200 text-slate-400"
+                            }`}
+                          />
+                        </div>
+                      ))}
+                    </div>
+
+                    <div className="flex items-center justify-end gap-2 pt-1">
+                      <button
+                        type="button"
+                        onClick={() => runAiBreakdown()}
+                        className="px-2.5 py-1 rounded-lg text-[11px] font-medium text-indigo-700 hover:bg-indigo-100/70 transition"
+                      >
+                        重新生成
+                      </button>
+                      <button
+                        type="button"
+                        disabled={
+                          aiSuggestions.filter(
+                            (s) => s.selected && s.title.trim()
+                          ).length === 0
+                        }
+                        onClick={adoptSelectedAiSuggestions}
+                        className="px-3 py-1 rounded-lg text-[11px] font-semibold bg-indigo-600 hover:bg-indigo-700 disabled:opacity-45 text-white transition"
+                      >
+                        采纳勾选步骤 (
+                        {
+                          aiSuggestions.filter(
+                            (s) => s.selected && s.title.trim()
+                          ).length
+                        }
+                        )
+                      </button>
+                    </div>
+                  </div>
+                )}
 
                 <div className="space-y-1.5 mb-2">
                   {modalSubtasks.map((sub, i) => (
