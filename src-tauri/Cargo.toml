@@ -1,6 +1,6 @@
 [package]
 name = "dailyflow-todo"
-version = "0.1.0"
+version = "0.2.0"
 description = "DailyFlow - AI Powered Daily TODO & Screenshot Task Extractor"
 authors = ["DailyFlow"]
 edition = "2021"
