@@ -636,7 +636,7 @@ export const App: React.FC = () => {
   return (
     <div className="h-screen w-screen flex bg-slate-50 text-slate-900 overflow-hidden">
       {/* Left Sidebar */}
-      <aside className="w-56 bg-white border-r border-slate-200/80 flex flex-col shrink-0">
+      <aside className="w-60 bg-white border-r border-slate-200/80 flex flex-col shrink-0">
         {/* Brand */}
         <div className="px-4 py-4 flex items-center gap-2.5 border-b border-slate-100">
           <div className="w-8 h-8 rounded-xl bg-gradient-to-br from-indigo-600 to-violet-600 text-white flex items-center justify-center shadow-sm">
@@ -654,13 +654,14 @@ export const App: React.FC = () => {
         <div className="p-3">
           <button
             onClick={handleStartCapture}
-            className="w-full py-2.5 px-3 rounded-xl bg-gradient-to-r from-indigo-600 to-violet-600 hover:from-indigo-700 hover:to-violet-700 text-white shadow-sm flex items-center justify-between transition group"
+            title={`截图提取待办 (${settings.screenshot_shortcut || "未设"})`}
+            className="w-full py-2.5 px-2.5 rounded-xl bg-gradient-to-r from-indigo-600 to-violet-600 hover:from-indigo-700 hover:to-violet-700 text-white shadow-sm flex items-center justify-between gap-1.5 transition group"
           >
-            <span className="inline-flex items-center gap-2 text-xs font-semibold">
-              <Camera className="w-4 h-4" />
+            <span className="inline-flex items-center gap-1.5 text-xs font-semibold whitespace-nowrap shrink-0">
+              <Camera className="w-4 h-4 shrink-0" />
               截图提取待办
             </span>
-            <kbd className="px-1.5 py-0.5 rounded bg-white/20 text-[10px] font-mono">
+            <kbd className="px-1.5 py-0.5 rounded bg-white/20 text-[10px] font-mono whitespace-nowrap truncate min-w-0">
               {settings.screenshot_shortcut || "未设"}
             </kbd>
           </button>
@@ -674,23 +675,25 @@ export const App: React.FC = () => {
               <button
                 key={item.key}
                 onClick={() => setNav(item.key)}
-                className={`w-full px-3 py-2.5 rounded-xl flex items-center justify-between text-xs font-medium transition ${
+                className={`w-full px-3 py-2.5 rounded-xl flex items-center justify-between gap-2 text-xs font-medium transition ${
                   active
                     ? "bg-indigo-50 text-indigo-700 font-semibold"
                     : "text-slate-600 hover:bg-slate-100 hover:text-slate-900"
                 }`}
               >
-                <span className="flex items-center gap-2.5">
+                <span className="flex items-center gap-2.5 whitespace-nowrap min-w-0">
                   <span
-                    className={active ? "text-indigo-600" : "text-slate-400"}
+                    className={`shrink-0 ${
+                      active ? "text-indigo-600" : "text-slate-400"
+                    }`}
                   >
                     {item.icon}
                   </span>
-                  {item.label}
+                  <span className="truncate">{item.label}</span>
                 </span>
                 {item.badge && (
                   <span
-                    className={`px-1.5 py-0.5 rounded-full text-[10px] ${
+                    className={`px-1.5 py-0.5 rounded-full text-[10px] shrink-0 ${
                       active
                         ? "bg-indigo-100 text-indigo-700"
                         : "bg-slate-100 text-slate-500"
@@ -710,25 +713,32 @@ export const App: React.FC = () => {
             onClick={() => setNav("settings")}
             className="w-full text-left px-2.5 py-2 rounded-lg bg-slate-50 hover:bg-slate-100 transition space-y-1"
           >
-            <div className="flex items-center justify-between">
-              <span className="text-slate-500">AI 模型</span>
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-slate-500 whitespace-nowrap shrink-0">
+                AI 模型
+              </span>
               <span
-                className={`inline-flex items-center gap-1 font-medium ${
+                title={aiConfigured ? settings.ai.model : "未配置"}
+                className={`inline-flex items-center gap-1 font-medium min-w-0 ${
                   aiConfigured ? "text-emerald-600" : "text-amber-600"
                 }`}
               >
                 <span
-                  className={`w-1.5 h-1.5 rounded-full ${
+                  className={`w-1.5 h-1.5 rounded-full shrink-0 ${
                     aiConfigured ? "bg-emerald-500" : "bg-amber-500"
                   }`}
                 />
-                {aiConfigured ? settings.ai.model : "未配置"}
+                <span className="truncate">
+                  {aiConfigured ? settings.ai.model : "未配置"}
+                </span>
               </span>
             </div>
-            <div className="flex items-center justify-between">
-              <span className="text-slate-500">截图热键</span>
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-slate-500 whitespace-nowrap shrink-0">
+                截图热键
+              </span>
               <span
-                className={`font-mono text-[10px] ${
+                className={`font-mono text-[10px] whitespace-nowrap truncate min-w-0 ${
                   shortcutStatus.registered
                     ? "text-indigo-600"
                     : "text-rose-500"
