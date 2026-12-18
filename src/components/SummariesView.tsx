@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useState } from "react";
 import {
+  AlertCircle,
   Calendar,
   Check,
   ChevronLeft,
@@ -7,12 +8,13 @@ import {
   Copy,
   Edit3,
   Loader2,
+  RefreshCw,
   Save,
   Sparkles,
   TrendingUp,
 } from "lucide-react";
 import { api } from "../api";
-import type { SummaryRecord, SummaryStats } from "../types";
+import type { AutoSummaryStatus, SummaryRecord, SummaryStats } from "../types";
 import {
   addDays,
   formatDateDisplay,
@@ -28,6 +30,8 @@ interface SummariesViewProps {
   initialTab?: "daily" | "weekly";
   initialDate?: string;
   aiConfigured: boolean;
+  autoSummaryStatus: AutoSummaryStatus | null;
+  onCheckAutoSummaryNow: () => Promise<void>;
   onRefreshSummaries: () => Promise<void>;
   onGoToSettings: () => void;
   onNotify: (msg: string, type?: "success" | "error" | "info") => void;
@@ -38,6 +42,8 @@ export const SummariesView: React.FC<SummariesViewProps> = ({
   initialTab = "daily",
   initialDate,
   aiConfigured,
+  autoSummaryStatus,
+  onCheckAutoSummaryNow,
   onRefreshSummaries,
   onGoToSettings,
   onNotify,
@@ -267,6 +273,33 @@ export const SummariesView: React.FC<SummariesViewProps> = ({
                 className="px-3 py-1.5 rounded-lg text-xs font-semibold bg-amber-600 text-white hover:bg-amber-700 shrink-0"
               >
                 前往配置 AI
+              </button>
+            </div>
+          )}
+
+          {autoSummaryStatus?.active_job && (
+            <div className="rounded-xl bg-indigo-50 border border-indigo-200 px-4 py-3 flex items-center gap-2.5 text-xs text-indigo-800">
+              <Loader2 className="w-4 h-4 animate-spin text-indigo-600 shrink-0" />
+              <span>
+                定时任务正在后台自动生成 <strong>{autoSummaryStatus.active_job}</strong>，完成后将自动刷新显示...
+              </span>
+            </div>
+          )}
+
+          {!autoSummaryStatus?.active_job && autoSummaryStatus?.last_error && (
+            <div className="rounded-xl bg-rose-50 border border-rose-200 px-4 py-3 flex items-center justify-between gap-3">
+              <div className="flex items-start gap-2 text-xs text-rose-800 min-w-0">
+                <AlertCircle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                <span className="break-all">
+                  最近一次定时自动总结失败：{autoSummaryStatus.last_error}
+                </span>
+              </div>
+              <button
+                onClick={onCheckAutoSummaryNow}
+                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg text-xs font-semibold bg-white border border-rose-200 text-rose-700 hover:bg-rose-100 shrink-0 transition"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                立即重试
               </button>
             </div>
           )}

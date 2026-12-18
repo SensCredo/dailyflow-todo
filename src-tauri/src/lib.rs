@@ -1,6 +1,7 @@
 mod ai;
 mod capture;
 mod models;
+mod scheduler;
 mod storage;
 
 use crate::capture::{
@@ -13,14 +14,19 @@ use crate::models::{
     LongTermTodo, Priority, RecurrenceRule, ScreenshotExtractionResult, SummaryRecord,
     SummaryStats, TodoItem, TodoSource,
 };
+use crate::scheduler::{
+    duration_until_next_tick, evaluate_due_jobs, normalize_hh_mm, AutoSummaryErrorPayload,
+    AutoSummarySchedulerState, AutoSummaryStatus, SummaryJobKind,
+};
 use crate::storage::{
     apply_long_term_status, build_date_overviews, compute_daily_stats, compute_weekly_stats,
-    current_iso_week_key, ensure_daily_page_inner, now_iso, push_long_term_to_daily_inner,
-    recompute_long_term_progress, sync_daily_from_subtask_toggle, sync_long_term_from_daily_toggle,
-    today_str, week_key_to_dates, AppState,
+    ensure_daily_page_inner, now_iso, push_long_term_to_daily_inner, recompute_long_term_progress,
+    sync_daily_from_subtask_toggle, sync_long_term_from_daily_toggle, today_str, week_key_to_dates,
+    AppState,
 };
-use chrono::{Datelike, Local, Timelike};
+use chrono::Local;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::sync::Mutex;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -929,6 +935,7 @@ fn get_period_stats(
 
 #[tauri::command]
 fn save_summary_content(
+    app: AppHandle,
     state: State<'_, AppState>,
     kind: String,
     period_key: String,
@@ -967,11 +974,17 @@ fn save_summary_content(
             created_at: now.clone(),
             updated_at: now,
         };
-        db.summaries.insert(key, rec.clone());
+        db.summaries.insert(key.clone(), rec.clone());
         rec
     };
 
     state.save_db_locked(&db)?;
+    drop(db);
+    if !record.content.trim().is_empty() {
+        app.state::<AutoSummarySchedulerState>()
+            .record_success(&key, &record.title);
+    }
+    emit_auto_summary_status(&app);
     Ok(record)
 }
 
@@ -1104,7 +1117,18 @@ async fn generate_daily_summary_cmd(
     app: AppHandle,
     date: String,
 ) -> Result<SummaryRecord, String> {
-    run_daily_summary_internal(&app, date, false).await
+    let key = format!("daily:{date}");
+    let _guard = app
+        .state::<AutoSummarySchedulerState>()
+        .try_acquire_job(&key)
+        .ok_or_else(|| "该日期的 AI 总结正在生成中，请稍候".to_string())?;
+    let res = run_daily_summary_internal(&app, date, false).await;
+    if let Ok(ref rec) = res {
+        app.state::<AutoSummarySchedulerState>()
+            .record_success(&key, &rec.title);
+        emit_auto_summary_status(&app);
+    }
+    res
 }
 
 #[tauri::command]
@@ -1112,7 +1136,18 @@ async fn generate_weekly_summary_cmd(
     app: AppHandle,
     week_key: String,
 ) -> Result<SummaryRecord, String> {
-    run_weekly_summary_internal(&app, week_key, false).await
+    let key = format!("weekly:{week_key}");
+    let _guard = app
+        .state::<AutoSummarySchedulerState>()
+        .try_acquire_job(&key)
+        .ok_or_else(|| "该周的 AI 总结正在生成中，请稍候".to_string())?;
+    let res = run_weekly_summary_internal(&app, week_key, false).await;
+    if let Ok(ref rec) = res {
+        app.state::<AutoSummarySchedulerState>()
+            .record_success(&key, &rec.title);
+        emit_auto_summary_status(&app);
+    }
+    res
 }
 
 // ==================== Screenshot & AI Extraction Commands ====================
@@ -1473,8 +1508,14 @@ fn get_settings(state: State<'_, AppState>) -> Result<AppSettings, String> {
 fn save_settings(
     app: AppHandle,
     state: State<'_, AppState>,
-    settings: AppSettings,
+    mut settings: AppSettings,
 ) -> Result<ShortcutStatus, String> {
+    settings.auto_daily_summary_time =
+        normalize_hh_mm(&settings.auto_daily_summary_time, "21:00");
+    settings.auto_weekly_summary_time =
+        normalize_hh_mm(&settings.auto_weekly_summary_time, "21:30");
+    settings.auto_weekly_summary_day = settings.auto_weekly_summary_day.clamp(1, 7);
+
     let shortcut = settings.screenshot_shortcut.clone();
     {
         let mut db = state.db.lock().map_err(|e| format!("锁定数据失败: {e}"))?;
@@ -1482,6 +1523,9 @@ fn save_settings(
         state.save_db_locked(&db)?;
     }
     let status = register_capture_shortcut(&app, &shortcut);
+    app.state::<AutoSummarySchedulerState>()
+        .reset_failures_and_wake();
+    emit_auto_summary_status(&app);
     Ok(status)
 }
 
@@ -1496,96 +1540,188 @@ fn get_shortcut_status(
     Ok(guard.clone())
 }
 
+#[tauri::command]
+fn get_auto_summary_status(
+    state: State<'_, AppState>,
+    scheduler: State<'_, AutoSummarySchedulerState>,
+) -> Result<AutoSummaryStatus, String> {
+    let db = state.db.lock().map_err(|e| format!("锁定数据失败: {e}"))?;
+    Ok(scheduler.snapshot(&db, Local::now()))
+}
+
+#[tauri::command]
+fn check_auto_summary_now(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    scheduler: State<'_, AutoSummarySchedulerState>,
+) -> Result<AutoSummaryStatus, String> {
+    scheduler.reset_failures_and_wake();
+    let db = state.db.lock().map_err(|e| format!("锁定数据失败: {e}"))?;
+    let snapshot = scheduler.snapshot(&db, Local::now());
+    drop(db);
+    emit_to_main(&app, "auto-summary-status", snapshot.clone());
+    Ok(snapshot)
+}
+
 // ==================== Background Auto Summary Scheduler ====================
 
-fn parse_hh_mm(s: &str) -> Option<(u32, u32)> {
-    let parts: Vec<&str> = s.trim().split(':').collect();
-    if parts.len() != 2 {
-        return None;
+fn emit_auto_summary_status(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let scheduler = app.state::<AutoSummarySchedulerState>();
+    let status = match state.db.lock() {
+        Ok(db) => scheduler.snapshot(&db, Local::now()),
+        Err(_) => return,
+    };
+    emit_to_main(app, "auto-summary-status", status);
+}
+
+async fn run_auto_summary_tick(app: &AppHandle, emit_when_idle: bool) {
+    let now = Local::now();
+    let today = now.date_naive().format("%Y-%m-%d").to_string();
+    let scheduler = app.state::<AutoSummarySchedulerState>();
+    scheduler.mark_checked(now);
+
+    let (due_jobs, rolled_over_day) = {
+        let state = app.state::<AppState>();
+        let mut db = match state.db.lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+
+        // Ensure today's daily page exists across midnight rollovers even while minimized to tray
+        let mut created_today_page = false;
+        if !db.daily_pages.contains_key(&today) {
+            ensure_daily_page_inner(&mut db, &today, false);
+            let _ = state.save_db_locked(&db);
+            created_today_page = true;
+        }
+
+        let jobs = evaluate_due_jobs(&db, now);
+        (jobs, created_today_page)
+    };
+
+    if rolled_over_day {
+        emit_to_main(app, "daily-page-updated", today);
     }
-    let h: u32 = parts[0].parse().ok()?;
-    let m: u32 = parts[1].parse().ok()?;
-    if h < 24 && m < 60 {
-        Some((h, m))
-    } else {
-        None
+
+    let due_keys: HashSet<String> = due_jobs.iter().map(|j| j.summary_key()).collect();
+    scheduler.prune_stale_failures(&due_keys);
+
+    if due_jobs.is_empty() {
+        if emit_when_idle || rolled_over_day {
+            emit_auto_summary_status(app);
+        }
+        return;
+    }
+
+    for job in due_jobs {
+        let key = job.summary_key();
+        let check_now = Local::now();
+        if scheduler.is_in_backoff(&key, check_now) {
+            continue;
+        }
+        let Some(_in_flight_guard) = scheduler.try_acquire_job(&key) else {
+            continue;
+        };
+
+        scheduler.set_active_job(Some(job.display_label()));
+        emit_auto_summary_status(app);
+
+        // Execute in an isolated subtask so an unexpected panic cannot kill the scheduler loop
+        let app_for_job = app.clone();
+        let job_for_task = job.clone();
+        let join_result = tauri::async_runtime::spawn(async move {
+            match job_for_task.kind {
+                SummaryJobKind::Daily => {
+                    run_daily_summary_internal(&app_for_job, job_for_task.period_key, true).await
+                }
+                SummaryJobKind::Weekly => {
+                    run_weekly_summary_internal(&app_for_job, job_for_task.period_key, true).await
+                }
+            }
+        })
+        .await;
+
+        scheduler.set_active_job(None);
+
+        match join_result {
+            Ok(Ok(rec)) => {
+                scheduler.record_success(&key, &rec.title);
+                let title = match (job.kind, job.is_catch_up) {
+                    (SummaryJobKind::Daily, false) => "DailyFlow 每日总结已自动生成",
+                    (SummaryJobKind::Daily, true) => "DailyFlow 每日总结已自动补生成",
+                    (SummaryJobKind::Weekly, false) => "DailyFlow 本周总结已自动生成",
+                    (SummaryJobKind::Weekly, true) => "DailyFlow 上周总结已自动补生成",
+                };
+                send_desktop_notification(
+                    app,
+                    title,
+                    &format!("{}（完成率 {:.1}%）", rec.title, rec.stats.completion_rate),
+                );
+            }
+            Ok(Err(err)) => {
+                let should_notify = scheduler.record_failure(&key, &err, Local::now());
+                if should_notify {
+                    emit_to_main(
+                        app,
+                        "auto-summary-error",
+                        AutoSummaryErrorPayload {
+                            kind: job.kind.as_str().to_string(),
+                            period_key: job.period_key.clone(),
+                            message: err.clone(),
+                        },
+                    );
+                    send_desktop_notification(
+                        app,
+                        "DailyFlow 自动总结失败",
+                        &format!("{}：{}", job.display_label(), err),
+                    );
+                }
+            }
+            Err(join_err) => {
+                let err = format!("后台总结任务异常终止: {join_err}");
+                let should_notify = scheduler.record_failure(&key, &err, Local::now());
+                if should_notify {
+                    emit_to_main(
+                        app,
+                        "auto-summary-error",
+                        AutoSummaryErrorPayload {
+                            kind: job.kind.as_str().to_string(),
+                            period_key: job.period_key.clone(),
+                            message: err.clone(),
+                        },
+                    );
+                    send_desktop_notification(
+                        app,
+                        "DailyFlow 自动总结异常",
+                        &format!("{}：{}", job.display_label(), err),
+                    );
+                }
+            }
+        }
+
+        emit_auto_summary_status(app);
     }
 }
 
 fn spawn_auto_summary_scheduler(app: AppHandle) {
+    let wake_notify = app.state::<AutoSummarySchedulerState>().wake_notifier();
     tauri::async_runtime::spawn(async move {
-        let mut interval = tokio::time::interval(std::time::Duration::from_secs(60));
+        // Brief startup delay so main webview & frontend event listeners finish mounting
+        tokio::select! {
+            _ = tokio::time::sleep(std::time::Duration::from_secs(3)) => {}
+            _ = wake_notify.notified() => {}
+        }
+
+        let mut first_tick = true;
         loop {
-            interval.tick().await;
-            let now = Local::now();
-            let cur_minutes = now.hour() * 60 + now.minute();
-            let cur_weekday = now.weekday().number_from_monday() as u8;
-            let today = today_str();
-            let week_key = current_iso_week_key();
+            run_auto_summary_tick(&app, first_tick).await;
+            first_tick = false;
 
-            let (should_run_daily, should_run_weekly) = {
-                let state = app.state::<AppState>();
-                let db = match state.db.lock() {
-                    Ok(g) => g,
-                    Err(_) => continue,
-                };
-                if !db.settings.ai.is_configured() {
-                    continue;
-                }
-
-                let daily_due = if db.settings.auto_daily_summary {
-                    if let Some((h, m)) = parse_hh_mm(&db.settings.auto_daily_summary_time) {
-                        let target_min = h * 60 + m;
-                        let has_today_summary = db.summaries.contains_key(&format!("daily:{today}"));
-                        let has_tasks = db
-                            .daily_pages
-                            .get(&today)
-                            .map(|p| !p.items.is_empty())
-                            .unwrap_or(false);
-                        cur_minutes >= target_min && !has_today_summary && has_tasks
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                };
-
-                let weekly_due = if db.settings.auto_weekly_summary
-                    && cur_weekday == db.settings.auto_weekly_summary_day
-                {
-                    if let Some((h, m)) = parse_hh_mm(&db.settings.auto_weekly_summary_time) {
-                        let target_min = h * 60 + m;
-                        let has_week_summary =
-                            db.summaries.contains_key(&format!("weekly:{week_key}"));
-                        cur_minutes >= target_min && !has_week_summary
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                };
-
-                (daily_due, weekly_due)
-            };
-
-            if should_run_daily {
-                if let Ok(rec) = run_daily_summary_internal(&app, today.clone(), true).await {
-                    send_desktop_notification(
-                        &app,
-                        "DailyFlow 每日总结已自动生成",
-                        &format!("{}（完成率 {:.1}%）", rec.title, rec.stats.completion_rate),
-                    );
-                }
-            }
-
-            if should_run_weekly {
-                if let Ok(rec) = run_weekly_summary_internal(&app, week_key.clone(), true).await {
-                    send_desktop_notification(
-                        &app,
-                        "DailyFlow 本周总结已自动生成",
-                        &format!("{}（完成率 {:.1}%）", rec.title, rec.stats.completion_rate),
-                    );
-                }
+            let sleep_dur = duration_until_next_tick(Local::now());
+            tokio::select! {
+                _ = tokio::time::sleep(sleep_dur) => {}
+                _ = wake_notify.notified() => {}
             }
         }
     });
@@ -1607,7 +1743,10 @@ fn setup_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
         .menu(&menu)
         .tooltip("DailyFlow - AI 每日 TODO")
         .on_menu_event(|app, event| match event.id.as_ref() {
-            "show" => bring_main_window_to_front(app),
+            "show" => {
+                bring_main_window_to_front(app);
+                app.state::<AutoSummarySchedulerState>().wake();
+            }
             "capture" => {
                 let handle = app.clone();
                 std::thread::spawn(move || {
@@ -1628,7 +1767,9 @@ fn setup_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
                 ..
             } = event
             {
-                bring_main_window_to_front(tray.app_handle());
+                let app = tray.app_handle();
+                bring_main_window_to_front(app);
+                app.state::<AutoSummarySchedulerState>().wake();
             }
         });
 
@@ -1647,6 +1788,7 @@ pub fn run() {
         .plugin(tauri_plugin_notification::init())
         .manage(CaptureState::default())
         .manage(ShortcutStateStore::default())
+        .manage(AutoSummarySchedulerState::default())
         .setup(|app| {
             let data_dir = app
                 .path()
@@ -1724,6 +1866,8 @@ pub fn run() {
             get_settings,
             save_settings,
             get_shortcut_status,
+            get_auto_summary_status,
+            check_auto_summary_now,
         ])
         .run(tauri::generate_context!())
         .expect("error while running DailyFlow Tauri application");

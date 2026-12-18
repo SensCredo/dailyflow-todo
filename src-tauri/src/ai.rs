@@ -20,20 +20,32 @@ fn build_chat_endpoint(base_url: &str) -> Result<String, String> {
     }
 }
 
-fn build_client() -> Result<Client, String> {
+fn build_client(timeout_secs: u64) -> Result<Client, String> {
     Client::builder()
-        .timeout(Duration::from_secs(90))
+        .connect_timeout(Duration::from_secs(20))
+        .timeout(Duration::from_secs(timeout_secs))
         .build()
         .map_err(|e| format!("初始化 HTTP 客户端失败: {e}"))
 }
 
-async fn send_chat_request(
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    let mut iter = s.chars();
+    let preview: String = iter.by_ref().take(max_chars).collect();
+    if iter.next().is_some() {
+        format!("{preview}...")
+    } else {
+        preview
+    }
+}
+
+async fn send_chat_request_with_timeout(
     base_url: &str,
     api_key: &str,
     payload: Value,
+    timeout_secs: u64,
 ) -> Result<String, String> {
     let endpoint = build_chat_endpoint(base_url)?;
-    let client = build_client()?;
+    let client = build_client(timeout_secs)?;
 
     let mut req = client
         .post(&endpoint)
@@ -55,11 +67,7 @@ async fn send_chat_request(
         .map_err(|e| format!("读取 AI 响应失败: {e}"))?;
 
     if !status.is_success() {
-        let preview = if body_text.len() > 400 {
-            format!("{}...", &body_text[..400])
-        } else {
-            body_text
-        };
+        let preview = truncate_chars(&body_text, 400);
         return Err(format!("AI 接口返回错误 HTTP {}: {}", status.as_u16(), preview));
     }
 
@@ -70,17 +78,31 @@ async fn send_chat_request(
         .pointer("/choices/0/message/content")
         .ok_or_else(|| "AI 响应中缺少 choices[0].message.content 字段".to_string())?;
 
-    if let Some(s) = content.as_str() {
-        Ok(s.trim().to_string())
+    let text = if let Some(s) = content.as_str() {
+        s.trim().to_string()
     } else if let Some(arr) = content.as_array() {
         let joined: Vec<String> = arr
             .iter()
             .filter_map(|part| part.get("text").and_then(|t| t.as_str()).map(|s| s.to_string()))
             .collect();
-        Ok(joined.join("\n").trim().to_string())
+        joined.join("\n").trim().to_string()
     } else {
-        Err("无法识别的 AI 返回内容格式".to_string())
+        return Err("无法识别的 AI 返回内容格式".to_string());
+    };
+
+    if text.is_empty() {
+        return Err("AI 返回了空内容，请检查模型状态或重试".to_string());
     }
+
+    Ok(text)
+}
+
+async fn send_chat_request(
+    base_url: &str,
+    api_key: &str,
+    payload: Value,
+) -> Result<String, String> {
+    send_chat_request_with_timeout(base_url, api_key, payload, 180).await
 }
 
 pub async fn test_connection(config: &AiConfig) -> ConnectionTestResult {
@@ -102,7 +124,7 @@ pub async fn test_connection(config: &AiConfig) -> ConnectionTestResult {
         "temperature": 0.1
     });
 
-    match send_chat_request(&config.base_url, &config.api_key, payload).await {
+    match send_chat_request_with_timeout(&config.base_url, &config.api_key, payload, 45).await {
         Ok(reply) => ConnectionTestResult {
             ok: true,
             message: format!("连接成功！模型响应：{}", reply),
@@ -402,7 +424,11 @@ pub async fn generate_daily_summary(
         completed_lines.join("\n")
     };
     let pending_block = if pending_lines.is_empty() {
-        "（无，全部已完成！）".to_string()
+        if completed_lines.is_empty() {
+            "（无）".to_string()
+        } else {
+            "（无，全部已完成！）".to_string()
+        }
     } else {
         pending_lines.join("\n")
     };
@@ -981,5 +1007,13 @@ mod tests {
         assert!(ctx.contains("完成个人知识库搭建"));
         assert!(ctx.contains("本周推进 1 个步骤（确定目录规范）"));
         assert!(ctx.contains("剩余 2 天，临近"));
+    }
+
+    #[test]
+    fn truncates_multibyte_error_text_without_panicking() {
+        let long_cn = "错误提示信息".repeat(120); // > 400 bytes & > 400 chars
+        let truncated = truncate_chars(&long_cn, 400);
+        assert!(truncated.ends_with("..."));
+        assert_eq!(truncated.chars().count(), 403);
     }
 }

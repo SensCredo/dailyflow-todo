@@ -64,6 +64,7 @@ pub fn today_str() -> String {
     Local::now().format("%Y-%m-%d").to_string()
 }
 
+#[allow(dead_code)]
 pub fn current_iso_week_key() -> String {
     let today = Local::now().date_naive();
     date_to_week_key(today)

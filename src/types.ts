@@ -216,3 +216,28 @@ export interface AutoCaptureNotificationPayload {
   brief_summary: string;
   error?: string | null;
 }
+
+export interface AutoSummaryStatus {
+  running: boolean;
+  daily_enabled: boolean;
+  daily_time: string;
+  daily_done_today: boolean;
+  weekly_enabled: boolean;
+  weekly_day: number;
+  weekly_time: string;
+  weekly_done_this_week: boolean;
+  active_job?: string | null;
+  last_checked_at?: string | null;
+  last_success_at?: string | null;
+  last_success_title?: string | null;
+  last_error?: string | null;
+  last_error_at?: string | null;
+  next_retry_at?: string | null;
+  block_reason?: string | null;
+}
+
+export interface AutoSummaryErrorPayload {
+  kind: "daily" | "weekly" | string;
+  period_key: string;
+  message: string;
+}

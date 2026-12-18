@@ -9,6 +9,7 @@ import {
   EyeOff,
   Keyboard,
   Loader2,
+  RefreshCw,
   Save,
   Settings as SettingsIcon,
   Zap,
@@ -16,6 +17,7 @@ import {
 import { api } from "../api";
 import type {
   AppSettings,
+  AutoSummaryStatus,
   ConnectionTestResult,
   ShortcutStatus,
 } from "../types";
@@ -23,8 +25,22 @@ import type {
 interface SettingsViewProps {
   settings: AppSettings;
   shortcutStatus: ShortcutStatus;
+  autoSummaryStatus: AutoSummaryStatus | null;
+  onCheckAutoSummaryNow: () => Promise<void>;
   onSaveSettings: (next: AppSettings) => Promise<void>;
   onNotify: (msg: string, type?: "success" | "error" | "info") => void;
+}
+
+function formatClockTime(iso?: string | null): string {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  return d.toLocaleTimeString("zh-CN", {
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit",
+    hour12: false,
+  });
 }
 
 const PROVIDER_PRESETS = [
@@ -105,6 +121,8 @@ function keyEventToShortcut(e: React.KeyboardEvent): string | null {
 export const SettingsView: React.FC<SettingsViewProps> = ({
   settings,
   shortcutStatus,
+  autoSummaryStatus,
+  onCheckAutoSummaryNow,
   onSaveSettings,
   onNotify,
 }) => {
@@ -119,6 +137,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     null
   );
   const [saving, setSaving] = useState(false);
+  const [checkingSchedule, setCheckingSchedule] = useState(false);
   const [recordingShortcut, setRecordingShortcut] = useState(false);
 
   useEffect(() => {
@@ -622,6 +641,106 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 </div>
               </div>
             </div>
+
+            {/* Live Auto Summary Scheduler Status */}
+            {autoSummaryStatus && (
+              <div
+                className={`rounded-xl border px-3.5 py-3 text-xs space-y-1.5 ${
+                  autoSummaryStatus.last_error
+                    ? "bg-rose-50/70 border-rose-200 text-rose-800"
+                    : autoSummaryStatus.block_reason
+                    ? "bg-amber-50/70 border-amber-200 text-amber-800"
+                    : "bg-indigo-50/50 border-indigo-100 text-slate-700"
+                }`}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 font-medium">
+                    {autoSummaryStatus.active_job ? (
+                      <>
+                        <Loader2 className="w-3.5 h-3.5 animate-spin text-indigo-600 shrink-0" />
+                        <span>
+                          正在后台自动生成：{autoSummaryStatus.active_job}...
+                        </span>
+                      </>
+                    ) : autoSummaryStatus.last_error ? (
+                      <>
+                        <AlertCircle className="w-3.5 h-3.5 text-rose-600 shrink-0" />
+                        <span>最近一次自动总结执行失败</span>
+                      </>
+                    ) : autoSummaryStatus.block_reason ? (
+                      <>
+                        <AlertCircle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                        <span>定时总结等待 AI 配置完成</span>
+                      </>
+                    ) : (
+                      <>
+                        <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                        <span>
+                          后台定时调度运行中 · 今日每日总结：
+                          {autoSummaryStatus.daily_enabled
+                            ? autoSummaryStatus.daily_done_today
+                              ? "已生成"
+                              : `待 ${autoSummaryStatus.daily_time} 自动触发`
+                            : "已关闭"}
+                        </span>
+                      </>
+                    )}
+                  </div>
+
+                  <button
+                    type="button"
+                    disabled={checkingSchedule || Boolean(autoSummaryStatus.active_job)}
+                    onClick={async () => {
+                      setCheckingSchedule(true);
+                      try {
+                        await onCheckAutoSummaryNow();
+                      } finally {
+                        setCheckingSchedule(false);
+                      }
+                    }}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-medium bg-white border border-slate-200 hover:bg-slate-50 text-slate-700 disabled:opacity-50 transition"
+                  >
+                    <RefreshCw
+                      className={`w-3 h-3 ${
+                        checkingSchedule ? "animate-spin" : ""
+                      }`}
+                    />
+                    立即检查触发
+                  </button>
+                </div>
+
+                {autoSummaryStatus.block_reason && (
+                  <p className="text-[11px] leading-relaxed">
+                    {autoSummaryStatus.block_reason}
+                  </p>
+                )}
+
+                {autoSummaryStatus.last_error && (
+                  <p className="text-[11px] leading-relaxed break-all">
+                    原因：{autoSummaryStatus.last_error}
+                    {autoSummaryStatus.next_retry_at && (
+                      <span className="ml-1.5 opacity-80">
+                        （将于 {formatClockTime(autoSummaryStatus.next_retry_at)} 自动重试，或点击右侧按钮立即重试）
+                      </span>
+                    )}
+                  </p>
+                )}
+
+                {!autoSummaryStatus.last_error &&
+                  !autoSummaryStatus.block_reason && (
+                    <p className="text-[11px] text-slate-500">
+                      后台常驻跨天时会自动初始化当日清单并按时触发；若关机或休眠错过昨日触发时间，次日打开程序后将自动补生成昨日总结。
+                      {autoSummaryStatus.last_success_title &&
+                        autoSummaryStatus.last_success_at && (
+                          <span className="ml-1">
+                            最近完成：{autoSummaryStatus.last_success_title}（
+                            {formatClockTime(autoSummaryStatus.last_success_at)}）
+                          </span>
+                        )}
+                    </p>
+                  )}
+              </div>
+            )}
 
             <label className="flex items-start gap-3 p-3 rounded-xl bg-slate-50 border border-slate-200/70 cursor-pointer">
               <input

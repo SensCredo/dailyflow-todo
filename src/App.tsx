@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import {
   AlertCircle,
@@ -24,6 +24,8 @@ import type {
   AiExtractedTodo,
   AppSettings,
   AutoCaptureNotificationPayload,
+  AutoSummaryErrorPayload,
+  AutoSummaryStatus,
   CaptureHistoryItem,
   CroppedImageEvent,
   DailyPage,
@@ -100,8 +102,16 @@ export const App: React.FC = () => {
     registered: false,
     message: "初始化中...",
   });
+  const [autoSummaryStatus, setAutoSummaryStatus] =
+    useState<AutoSummaryStatus | null>(null);
   const [reviewImage, setReviewImage] = useState<string | null>(null);
   const [toasts, setToasts] = useState<Toast[]>([]);
+
+  const todayRef = useRef<string>(getTodayStr());
+  const selectedDateRef = useRef<string>(selectedDate);
+  useEffect(() => {
+    selectedDateRef.current = selectedDate;
+  }, [selectedDate]);
 
   const notify = useCallback(
     (message: string, type: "success" | "error" | "info" = "info") => {
@@ -139,7 +149,8 @@ export const App: React.FC = () => {
   const refreshAllMeta = useCallback(async () => {
     try {
       const today = getTodayStr();
-      const [tpls, ltTodos, todayPg, sums, hist, cfg, scStatus, ovs] =
+      todayRef.current = today;
+      const [tpls, ltTodos, todayPg, sums, hist, cfg, scStatus, ovs, autoSt] =
         await Promise.all([
           api.listFixedTemplates(),
           api.listLongTermTodos(),
@@ -149,6 +160,7 @@ export const App: React.FC = () => {
           api.getSettings(),
           api.getShortcutStatus(),
           api.listDateOverviews(),
+          api.getAutoSummaryStatus(),
         ]);
       setTemplates(tpls);
       setLongTermTodos(ltTodos);
@@ -158,10 +170,43 @@ export const App: React.FC = () => {
       setSettings(cfg);
       setShortcutStatus(scStatus);
       setOverviews(ovs);
+      setAutoSummaryStatus(autoSt);
     } catch (err) {
       notify(`初始化数据失败: ${err}`, "error");
     }
   }, [notify]);
+
+  const syncOnDateRolloverOrWake = useCallback(async () => {
+    const nowToday = getTodayStr();
+    const prevToday = todayRef.current;
+    const rolledOver = nowToday !== prevToday;
+    if (rolledOver) {
+      todayRef.current = nowToday;
+      if (selectedDateRef.current === prevToday) {
+        selectedDateRef.current = nowToday;
+        setSelectedDate(nowToday);
+      }
+      setSummaryInitialDate((prev) => (prev === prevToday ? nowToday : prev));
+    }
+
+    try {
+      const [todayPg, sums, ovs, autoSt] = await Promise.all([
+        api.getDailyPage(nowToday),
+        api.listSummaries(),
+        api.listDateOverviews(),
+        api.getAutoSummaryStatus(),
+      ]);
+      setTodayPage(todayPg);
+      if (selectedDateRef.current === nowToday) {
+        setDailyPage(todayPg);
+      }
+      setSummaries(sums);
+      setOverviews(ovs);
+      setAutoSummaryStatus(autoSt);
+    } catch {
+      // Ignore transient refresh errors during window wake
+    }
+  }, []);
 
   useEffect(() => {
     refreshAllMeta();
@@ -171,18 +216,59 @@ export const App: React.FC = () => {
     loadDailyPage(selectedDate);
   }, [selectedDate, loadDailyPage]);
 
+  // Keep today's date, pages, and auto-generated summaries fresh across midnight & tray restores
+  useEffect(() => {
+    const handleFocus = () => {
+      syncOnDateRolloverOrWake();
+    };
+    const handleVisibility = () => {
+      if (document.visibilityState === "visible") {
+        syncOnDateRolloverOrWake();
+      }
+    };
+    window.addEventListener("focus", handleFocus);
+    document.addEventListener("visibilitychange", handleVisibility);
+
+    const timer = window.setInterval(() => {
+      if (getTodayStr() !== todayRef.current) {
+        syncOnDateRolloverOrWake();
+      }
+    }, 30_000);
+
+    return () => {
+      window.removeEventListener("focus", handleFocus);
+      document.removeEventListener("visibilitychange", handleVisibility);
+      window.clearInterval(timer);
+    };
+  }, [syncOnDateRolloverOrWake]);
+
   // Listen to backend Tauri events
   useEffect(() => {
+    let disposed = false;
     const unlisteners: Array<() => void> = [];
 
-    listen<CroppedImageEvent>("screenshot-cropped", (event) => {
-      setReviewImage(event.payload.image_data_url);
-    }).then((u) => unlisteners.push(u));
+    const register = <T,>(
+      eventName: string,
+      handler: (payload: T) => void
+    ) => {
+      listen<T>(eventName, (event) => {
+        if (!disposed) handler(event.payload);
+      }).then((unlisten) => {
+        if (disposed) {
+          unlisten();
+        } else {
+          unlisteners.push(unlisten);
+        }
+      });
+    };
 
-    listen<AutoCaptureNotificationPayload>(
+    register<CroppedImageEvent>("screenshot-cropped", (payload) => {
+      setReviewImage(payload.image_data_url);
+    });
+
+    register<AutoCaptureNotificationPayload>(
       "auto-capture-completed",
-      (event) => {
-        const p = event.payload;
+      (p) => {
         if (p.error) {
           notify(`截图自动识别失败：${p.error}`, "error");
         } else {
@@ -192,28 +278,46 @@ export const App: React.FC = () => {
               : "截图已识别，未发现需要新增的待办事项",
             "success"
           );
-          loadDailyPage(selectedDate);
+          loadDailyPage(selectedDateRef.current);
           api.listCaptureHistory().then(setCaptureHistory).catch(() => {});
         }
       }
-    ).then((u) => unlisteners.push(u));
+    );
 
-    listen<string>("capture-error", (event) => {
-      notify(`截图错误：${event.payload}`, "error");
-    }).then((u) => unlisteners.push(u));
+    register<string>("capture-error", (payload) => {
+      notify(`截图错误：${payload}`, "error");
+    });
 
-    listen<SummaryRecord>("summary-updated", (event) => {
+    register<SummaryRecord>("summary-updated", (payload) => {
       api.listSummaries().then(setSummaries).catch(() => {});
       api.listDateOverviews().then(setOverviews).catch(() => {});
-      if (event.payload.auto_generated) {
-        notify(`已自动生成：${event.payload.title}`, "success");
+      api.getAutoSummaryStatus().then(setAutoSummaryStatus).catch(() => {});
+      if (payload.auto_generated) {
+        notify(`已自动生成：${payload.title}`, "success");
       }
-    }).then((u) => unlisteners.push(u));
+    });
+
+    register<string>("daily-page-updated", () => {
+      syncOnDateRolloverOrWake();
+    });
+
+    register<AutoSummaryStatus>("auto-summary-status", (payload) => {
+      setAutoSummaryStatus(payload);
+    });
+
+    register<AutoSummaryErrorPayload>("auto-summary-error", (payload) => {
+      const kindLabel = payload.kind === "weekly" ? "每周" : "每日";
+      notify(
+        `自动生成${kindLabel}总结失败（${payload.period_key}）：${payload.message}`,
+        "error"
+      );
+    });
 
     return () => {
+      disposed = true;
       for (const u of unlisteners) u();
     };
-  }, [loadDailyPage, notify, selectedDate]);
+  }, [loadDailyPage, notify, syncOnDateRolloverOrWake]);
 
   const aiConfigured =
     settings.ai.base_url.trim().length > 0 &&
@@ -525,16 +629,35 @@ export const App: React.FC = () => {
   const handleSaveSettings = async (next: AppSettings) => {
     try {
       const scStatus = await api.saveSettings(next);
-      setSettings(next);
+      const [savedCfg, autoSt] = await Promise.all([
+        api.getSettings(),
+        api.getAutoSummaryStatus(),
+      ]);
+      setSettings(savedCfg);
       setShortcutStatus(scStatus);
+      setAutoSummaryStatus(autoSt);
       notify(
         scStatus.registered
-          ? "设置已保存，全局快捷键已更新生效"
+          ? "设置已保存，全局快捷键与定时总结计划已更新生效"
           : `设置已保存（${scStatus.message}）`,
         scStatus.registered ? "success" : "info"
       );
     } catch (err) {
       notify(`保存设置失败: ${err}`, "error");
+    }
+  };
+
+  const handleCheckAutoSummaryNow = async () => {
+    try {
+      const st = await api.checkAutoSummaryNow();
+      setAutoSummaryStatus(st);
+      if (st.block_reason) {
+        notify(st.block_reason, "info");
+      } else {
+        notify("已触发后台定时总结立即检查", "info");
+      }
+    } catch (err) {
+      notify(`触发检查失败: ${err}`, "error");
     }
   };
 
@@ -826,13 +949,17 @@ export const App: React.FC = () => {
             initialTab={summaryInitialTab}
             initialDate={summaryInitialDate}
             aiConfigured={aiConfigured}
+            autoSummaryStatus={autoSummaryStatus}
+            onCheckAutoSummaryNow={handleCheckAutoSummaryNow}
             onRefreshSummaries={async () => {
-              const [sums, ovs] = await Promise.all([
+              const [sums, ovs, autoSt] = await Promise.all([
                 api.listSummaries(),
                 api.listDateOverviews(),
+                api.getAutoSummaryStatus(),
               ]);
               setSummaries(sums);
               setOverviews(ovs);
+              setAutoSummaryStatus(autoSt);
             }}
             onGoToSettings={() => setNav("settings")}
             onNotify={notify}
@@ -858,6 +985,8 @@ export const App: React.FC = () => {
           <SettingsView
             settings={settings}
             shortcutStatus={shortcutStatus}
+            autoSummaryStatus={autoSummaryStatus}
+            onCheckAutoSummaryNow={handleCheckAutoSummaryNow}
             onSaveSettings={handleSaveSettings}
             onNotify={notify}
           />

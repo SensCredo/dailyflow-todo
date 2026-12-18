@@ -3,6 +3,7 @@ import type {
   AiConfig,
   AiExtractedTodo,
   AppSettings,
+  AutoSummaryStatus,
   CaptureHistoryItem,
   CaptureSessionPayload,
   CommitExtractedLongTermInput,
@@ -166,4 +167,8 @@ export const api = {
   saveSettings: (settings: AppSettings) =>
     invoke<ShortcutStatus>("save_settings", { settings }),
   getShortcutStatus: () => invoke<ShortcutStatus>("get_shortcut_status"),
+  getAutoSummaryStatus: () =>
+    invoke<AutoSummaryStatus>("get_auto_summary_status"),
+  checkAutoSummaryNow: () =>
+    invoke<AutoSummaryStatus>("check_auto_summary_now"),
 };
