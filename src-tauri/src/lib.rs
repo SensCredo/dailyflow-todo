@@ -27,6 +27,7 @@ use crate::storage::{
 use chrono::Local;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
@@ -45,6 +46,17 @@ pub struct ShortcutStatus {
 #[derive(Default)]
 pub struct ShortcutStateStore {
     pub status: Mutex<ShortcutStatus>,
+}
+
+#[derive(Default)]
+pub struct MainWindowBackgroundState {
+    pub in_background: AtomicBool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MainWindowActivatedPayload {
+    pub jump_to_today: bool,
+    pub today: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1727,6 +1739,22 @@ fn spawn_auto_summary_scheduler(app: AppHandle) {
     });
 }
 
+fn restore_main_window_from_tray(app: &AppHandle) {
+    app.state::<MainWindowBackgroundState>()
+        .in_background
+        .store(false, Ordering::SeqCst);
+    bring_main_window_to_front(app);
+    emit_to_main(
+        app,
+        "main-window-activated",
+        MainWindowActivatedPayload {
+            jump_to_today: true,
+            today: today_str(),
+        },
+    );
+    app.state::<AutoSummarySchedulerState>().wake();
+}
+
 fn setup_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     let show_item = MenuItem::with_id(app, "show", "打开 DailyFlow 主窗口", true, None::<&str>)?;
     let capture_item = MenuItem::with_id(
@@ -1744,8 +1772,7 @@ fn setup_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
         .tooltip("DailyFlow - AI 每日 TODO")
         .on_menu_event(|app, event| match event.id.as_ref() {
             "show" => {
-                bring_main_window_to_front(app);
-                app.state::<AutoSummarySchedulerState>().wake();
+                restore_main_window_from_tray(app);
             }
             "capture" => {
                 let handle = app.clone();
@@ -1767,9 +1794,7 @@ fn setup_tray(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
                 ..
             } = event
             {
-                let app = tray.app_handle();
-                bring_main_window_to_front(app);
-                app.state::<AutoSummarySchedulerState>().wake();
+                restore_main_window_from_tray(tray.app_handle());
             }
         });
 
@@ -1788,6 +1813,7 @@ pub fn run() {
         .plugin(tauri_plugin_notification::init())
         .manage(CaptureState::default())
         .manage(ShortcutStateStore::default())
+        .manage(MainWindowBackgroundState::default())
         .manage(AutoSummarySchedulerState::default())
         .setup(|app| {
             let data_dir = app
@@ -1810,18 +1836,50 @@ pub fn run() {
         })
         .on_window_event(|window, event| {
             if window.label() == "main" {
-                if let WindowEvent::CloseRequested { api, .. } = event {
-                    let minimize_to_tray = window
-                        .app_handle()
-                        .state::<AppState>()
-                        .db
-                        .lock()
-                        .map(|db| db.settings.minimize_to_tray)
-                        .unwrap_or(true);
-                    if minimize_to_tray {
-                        api.prevent_close();
-                        let _ = window.hide();
+                let app_handle = window.app_handle();
+                match event {
+                    WindowEvent::CloseRequested { api, .. } => {
+                        let minimize_to_tray = app_handle
+                            .state::<AppState>()
+                            .db
+                            .lock()
+                            .map(|db| db.settings.minimize_to_tray)
+                            .unwrap_or(true);
+                        if minimize_to_tray {
+                            api.prevent_close();
+                            app_handle
+                                .state::<MainWindowBackgroundState>()
+                                .in_background
+                                .store(true, Ordering::SeqCst);
+                            let _ = window.hide();
+                        }
                     }
+                    WindowEvent::Resized(_) | WindowEvent::Focused(false) => {
+                        if window.is_minimized().unwrap_or(false) {
+                            app_handle
+                                .state::<MainWindowBackgroundState>()
+                                .in_background
+                                .store(true, Ordering::SeqCst);
+                        }
+                    }
+                    WindowEvent::Focused(true) => {
+                        let was_in_background = app_handle
+                            .state::<MainWindowBackgroundState>()
+                            .in_background
+                            .swap(false, Ordering::SeqCst);
+                        emit_to_main(
+                            app_handle,
+                            "main-window-activated",
+                            MainWindowActivatedPayload {
+                                jump_to_today: was_in_background,
+                                today: today_str(),
+                            },
+                        );
+                        if was_in_background {
+                            app_handle.state::<AutoSummarySchedulerState>().wake();
+                        }
+                    }
+                    _ => {}
                 }
             }
         })

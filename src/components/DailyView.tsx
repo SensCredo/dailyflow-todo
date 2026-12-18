@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import {
   ArrowRight,
   Calendar as CalendarIcon,
@@ -37,6 +37,8 @@ import {
 
 interface DailyViewProps {
   date: string;
+  today?: string;
+  calendarSyncToken?: number;
   page: DailyPage | null;
   overviews: DateOverview[];
   longTermTodos: LongTermTodo[];
@@ -94,6 +96,8 @@ const PRIORITY_META: Record<
 
 export const DailyView: React.FC<DailyViewProps> = ({
   date,
+  today: todayProp,
+  calendarSyncToken = 0,
   page,
   overviews,
   longTermTodos,
@@ -136,6 +140,13 @@ export const DailyView: React.FC<DailyViewProps> = ({
     year: selectedDateObj.getFullYear(),
     month: selectedDateObj.getMonth(),
   });
+
+  useEffect(() => {
+    setCalMonth({
+      year: selectedDateObj.getFullYear(),
+      month: selectedDateObj.getMonth(),
+    });
+  }, [selectedDateObj, calendarSyncToken]);
 
   const overviewMap = useMemo(() => {
     const map = new Map<string, DateOverview>();
@@ -237,7 +248,7 @@ export const DailyView: React.FC<DailyViewProps> = ({
     setCalMonth({ year: d.getFullYear(), month: d.getMonth() });
   };
 
-  const today = getTodayStr();
+  const today = todayProp || getTodayStr();
 
   const activeLongTermTasks = useMemo(() => {
     const pRank: Record<Priority, number> = { high: 0, medium: 1, low: 2 };

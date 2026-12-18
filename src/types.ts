@@ -241,3 +241,8 @@ export interface AutoSummaryErrorPayload {
   period_key: string;
   message: string;
 }
+
+export interface MainWindowActivatedPayload {
+  jump_to_today: boolean;
+  today: string;
+}

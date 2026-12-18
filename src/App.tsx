@@ -33,6 +33,7 @@ import type {
   FixedTodoTemplate,
   LongTermStatus,
   LongTermTodo,
+  MainWindowActivatedPayload,
   Priority,
   RecurrenceRule,
   ShortcutStatus,
@@ -76,7 +77,9 @@ const DEFAULT_SETTINGS: AppSettings = {
 
 export const App: React.FC = () => {
   const [nav, setNav] = useState<NavKey>("daily");
+  const [currentToday, setCurrentToday] = useState<string>(getTodayStr());
   const [selectedDate, setSelectedDate] = useState<string>(getTodayStr());
+  const [calendarSyncToken, setCalendarSyncToken] = useState(0);
   const [dailyPage, setDailyPage] = useState<DailyPage | null>(null);
   const [todayPage, setTodayPage] = useState<DailyPage | null>(null);
   const [loadingPage, setLoadingPage] = useState(true);
@@ -109,6 +112,7 @@ export const App: React.FC = () => {
 
   const todayRef = useRef<string>(getTodayStr());
   const selectedDateRef = useRef<string>(selectedDate);
+  const dailyPageReqIdRef = useRef(0);
   useEffect(() => {
     selectedDateRef.current = selectedDate;
   }, [selectedDate]);
@@ -126,21 +130,27 @@ export const App: React.FC = () => {
 
   const loadDailyPage = useCallback(
     async (date: string) => {
+      const reqId = ++dailyPageReqIdRef.current;
       setLoadingPage(true);
       try {
         const [page, ovs] = await Promise.all([
           api.getDailyPage(date),
           api.listDateOverviews(),
         ]);
+        if (reqId !== dailyPageReqIdRef.current) return;
         setDailyPage(page);
         if (date === getTodayStr()) {
           setTodayPage(page);
         }
         setOverviews(ovs);
       } catch (err) {
-        notify(`加载清单失败: ${err}`, "error");
+        if (reqId === dailyPageReqIdRef.current) {
+          notify(`加载清单失败: ${err}`, "error");
+        }
       } finally {
-        setLoadingPage(false);
+        if (reqId === dailyPageReqIdRef.current) {
+          setLoadingPage(false);
+        }
       }
     },
     [notify]
@@ -150,6 +160,7 @@ export const App: React.FC = () => {
     try {
       const today = getTodayStr();
       todayRef.current = today;
+      setCurrentToday(today);
       const [tpls, ltTodos, todayPg, sums, hist, cfg, scStatus, ovs, autoSt] =
         await Promise.all([
           api.listFixedTemplates(),
@@ -176,37 +187,47 @@ export const App: React.FC = () => {
     }
   }, [notify]);
 
-  const syncOnDateRolloverOrWake = useCallback(async () => {
-    const nowToday = getTodayStr();
-    const prevToday = todayRef.current;
-    const rolledOver = nowToday !== prevToday;
-    if (rolledOver) {
-      todayRef.current = nowToday;
-      if (selectedDateRef.current === prevToday) {
-        selectedDateRef.current = nowToday;
-        setSelectedDate(nowToday);
-      }
-      setSummaryInitialDate((prev) => (prev === prevToday ? nowToday : prev));
-    }
+  const syncOnDateRolloverOrWake = useCallback(
+    async (options?: { jumpToToday?: boolean; backendToday?: string }) => {
+      const nowToday = options?.backendToday || getTodayStr();
+      const prevToday = todayRef.current;
+      const rolledOver = nowToday !== prevToday;
+      const shouldJumpToToday = Boolean(options?.jumpToToday) || rolledOver;
 
-    try {
-      const [todayPg, sums, ovs, autoSt] = await Promise.all([
-        api.getDailyPage(nowToday),
-        api.listSummaries(),
-        api.listDateOverviews(),
-        api.getAutoSummaryStatus(),
-      ]);
-      setTodayPage(todayPg);
-      if (selectedDateRef.current === nowToday) {
-        setDailyPage(todayPg);
+      if (rolledOver) {
+        todayRef.current = nowToday;
+        setCurrentToday(nowToday);
       }
-      setSummaries(sums);
-      setOverviews(ovs);
-      setAutoSummaryStatus(autoSt);
-    } catch {
-      // Ignore transient refresh errors during window wake
-    }
-  }, []);
+
+      if (shouldJumpToToday) {
+        if (selectedDateRef.current !== nowToday) {
+          selectedDateRef.current = nowToday;
+          setSelectedDate(nowToday);
+        }
+        setCalendarSyncToken((n) => n + 1);
+        setSummaryInitialDate(nowToday);
+      }
+
+      try {
+        const [todayPg, sums, ovs, autoSt] = await Promise.all([
+          api.getDailyPage(nowToday),
+          api.listSummaries(),
+          api.listDateOverviews(),
+          api.getAutoSummaryStatus(),
+        ]);
+        setTodayPage(todayPg);
+        if (selectedDateRef.current === nowToday) {
+          setDailyPage(todayPg);
+        }
+        setSummaries(sums);
+        setOverviews(ovs);
+        setAutoSummaryStatus(autoSt);
+      } catch {
+        // Ignore transient refresh errors during window wake
+      }
+    },
+    []
+  );
 
   useEffect(() => {
     refreshAllMeta();
@@ -218,12 +239,17 @@ export const App: React.FC = () => {
 
   // Keep today's date, pages, and auto-generated summaries fresh across midnight & tray restores
   useEffect(() => {
+    let wasHidden = document.visibilityState === "hidden";
     const handleFocus = () => {
       syncOnDateRolloverOrWake();
     };
     const handleVisibility = () => {
-      if (document.visibilityState === "visible") {
-        syncOnDateRolloverOrWake();
+      if (document.visibilityState === "hidden") {
+        wasHidden = true;
+      } else if (document.visibilityState === "visible") {
+        const restoredFromHidden = wasHidden;
+        wasHidden = false;
+        syncOnDateRolloverOrWake({ jumpToToday: restoredFromHidden });
       }
     };
     window.addEventListener("focus", handleFocus);
@@ -297,9 +323,19 @@ export const App: React.FC = () => {
       }
     });
 
-    register<string>("daily-page-updated", () => {
-      syncOnDateRolloverOrWake();
+    register<string>("daily-page-updated", (updatedDate) => {
+      syncOnDateRolloverOrWake({ backendToday: updatedDate });
     });
+
+    register<MainWindowActivatedPayload>(
+      "main-window-activated",
+      (payload) => {
+        syncOnDateRolloverOrWake({
+          jumpToToday: payload.jump_to_today,
+          backendToday: payload.today,
+        });
+      }
+    );
 
     register<AutoSummaryStatus>("auto-summary-status", (payload) => {
       setAutoSummaryStatus(payload);
@@ -879,6 +915,8 @@ export const App: React.FC = () => {
         {nav === "daily" && (
           <DailyView
             date={selectedDate}
+            today={currentToday}
+            calendarSyncToken={calendarSyncToken}
             page={dailyPage}
             overviews={overviews}
             longTermTodos={longTermTodos}
